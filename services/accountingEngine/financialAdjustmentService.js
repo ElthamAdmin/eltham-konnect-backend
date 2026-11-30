@@ -37,7 +37,7 @@ const getAdministrator = (user) => {
     fail("Owner/Admin access is required.", 403);
   }
 
-  const id = String(user._id || user.id || "").trim();
+    const id = String(user._id || user.id || user.userId || "").trim();
 
   if (!id) {
     fail("An identified administrator is required.", 403);
