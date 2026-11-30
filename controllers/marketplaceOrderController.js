@@ -2,6 +2,11 @@ const MarketplaceOrder = require("../models/MarketplaceOrder");
 const MarketplaceCart = require("../models/MarketplaceCart");
 const MarketplaceProduct = require("../models/MarketplaceProduct");
 const AmazonAssociateItem = require("../models/AmazonAssociateItem");
+const FinancialAccount = require("../models/FinancialAccount");
+const ChartOfAccount = require("../models/ChartOfAccount");
+const {
+  isRetiredPostingAccount,
+} = require("../services/accountingEngine/validationService");
 
 const {
   postJournalEntry,
@@ -125,7 +130,55 @@ const postMarketplaceAccountingForOrder = async (order, req) => {
   return order;
 };
 
-const postMarketplacePaymentForOrder = async (order, req) => {
+const loadMarketplaceReceivingAccounts = async () => {
+  const accounts = await FinancialAccount.find({
+    status: "Active",
+    accountType: { $in: ["Bank", "Cash"] },
+    currency: "JMD",
+  })
+    .select("accountNumber accountName linkedChartAccountCode branch")
+    .sort({ accountName: 1, accountNumber: 1 })
+    .lean();
+
+  const linkedCodes = accounts
+    .map((account) => account.linkedChartAccountCode)
+    .filter((code) => code && !isRetiredPostingAccount(code));
+
+  const chartAccounts = await ChartOfAccount.find({
+    accountCode: { $in: linkedCodes },
+    status: "Active",
+    accountCategory: "Asset",
+    normalBalance: "Debit",
+  })
+    .select("accountCode")
+    .lean();
+
+  const validCodes = new Set(chartAccounts.map((account) => account.accountCode));
+  return accounts.filter((account) => validCodes.has(account.linkedChartAccountCode));
+};
+
+const getMarketplaceReceivingAccounts = async (req, res) => {
+  try {
+    const accounts = await loadMarketplaceReceivingAccounts();
+
+    return res.json({
+      success: true,
+      data: accounts.map(({ accountNumber, accountName, branch }) => ({
+        accountNumber,
+        accountName,
+        branch,
+      })),
+    });
+  } catch (error) {
+    console.error("Marketplace receiving accounts error:", error.message);
+    return res.status(500).json({
+      success: false,
+      message: "Could not load marketplace receiving accounts.",
+    });
+  }
+};
+
+const postMarketplacePaymentForOrder = async (order, req, receivingAccount) => {
   if (order.paymentPosted) {
     return order;
   }
@@ -147,7 +200,7 @@ const postMarketplacePaymentForOrder = async (order, req) => {
       req.user?.fullName || req.user?.name || req.user?.email || "System User",
     lines: [
       {
-        accountCode: SYSTEM_ACCOUNTS.CASH_ON_HAND,
+                accountCode: receivingAccount.linkedChartAccountCode,
         debit: paymentAmount,
         credit: 0,
         description: `Marketplace payment received for ${order.orderNumber}`,
@@ -350,8 +403,28 @@ const updateMarketplaceOrderStatus = async (req, res) => {
       });
     }
 
-        if (status === "Paid") {
+            if (status === "Paid") {
       try {
+        let receivingAccount;
+
+        if (!order.paymentPosted) {
+          const requestedAccount = String(
+            req.body?.receivingAccountNumber || ""
+          ).trim();
+
+          const accounts = await loadMarketplaceReceivingAccounts();
+          receivingAccount = accounts.find(
+            (account) => account.accountNumber === requestedAccount
+          );
+
+          if (!receivingAccount) {
+            return res.status(400).json({
+              success: false,
+              message: "Select the active JMD bank or cash account that received the payment.",
+            });
+          }
+        }
+
         if (!order.inventoryDeducted) {
           await deductInventoryForOrder(order);
         }
@@ -359,10 +432,12 @@ const updateMarketplaceOrderStatus = async (req, res) => {
         if (!order.accountingPosted) {
           await postMarketplaceAccountingForOrder(order, req);
         }
-                if (!order.paymentPosted) {
-          await postMarketplacePaymentForOrder(order, req);
+
+        if (!order.paymentPosted) {
+          await postMarketplacePaymentForOrder(order, req, receivingAccount);
         }
-                await syncAssociateInventoryAfterSale(order);
+
+        await syncAssociateInventoryAfterSale(order);
       } catch (postingError) {
         console.error("Marketplace paid posting error:", postingError);
 
@@ -405,4 +480,5 @@ module.exports = {
   getMyMarketplaceOrders,
   getAllMarketplaceOrders,
   updateMarketplaceOrderStatus,
+  getMarketplaceReceivingAccounts,
 };

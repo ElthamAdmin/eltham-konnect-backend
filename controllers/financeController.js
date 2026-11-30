@@ -12,6 +12,9 @@ const {
   SYSTEM_ACCOUNTS,
   rebuildAllAccountBalancesFromLedger,
 } = require("../utils/generalLedgerPoster");
+const {
+  isRetiredPostingAccount,
+} = require("../services/accountingEngine/validationService");
 
 const roundMoney = (value) =>
   Math.round((Number(value || 0) + Number.EPSILON) * 100) / 100;
@@ -307,6 +310,13 @@ const createExpense = async (req, res) => {
 let paidFromAccountName = "";
 let selectedFinancialAccount = null;
 
+        if (!paidFromAccountNumber) {
+      return res.status(400).json({
+        success: false,
+        message: "Select the actual account used for this payment.",
+      });
+    }
+
     if (paidFromAccountNumber) {
       selectedFinancialAccount = await FinancialAccount.findOne({
   accountNumber: paidFromAccountNumber,
@@ -338,6 +348,17 @@ if (!selectedFinancialAccount.linkedChartAccountCode) {
 
 paidFromAccountName = selectedFinancialAccount.accountName;
 
+      if (
+        selectedFinancialAccount.status !== "Active" ||
+        !selectedFinancialAccount.linkedChartAccountCode ||
+        isRetiredPostingAccount(selectedFinancialAccount.linkedChartAccountCode)
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Select an active payment account linked to an operating ledger account.",
+        });
+      }
+
       await AccountTransaction.create({
         transactionNumber: `TRN-${Date.now()}`,
         accountNumber: selectedFinancialAccount.accountNumber,
@@ -365,13 +386,11 @@ paidFromAccountName = selectedFinancialAccount.accountName;
         credit: 0,
         description: `${category}: ${description}`,
       },
-      {
-        accountCode:
-  selectedFinancialAccount?.linkedChartAccountCode ||
-  SYSTEM_ACCOUNTS.CASH_ON_HAND,
+            {
+        accountCode: selectedFinancialAccount.linkedChartAccountCode,
         debit: 0,
         credit: numericAmount,
-        description: `Expense paid from ${selectedFinancialAccount?.accountName || "Cash on Hand"}`,
+        description: `Expense paid from ${selectedFinancialAccount.accountName}`,
       },
     ],
   });
@@ -635,7 +654,14 @@ const createPayroll = async (req, res) => {
     let paidFromAccountName = "";
 let selectedFinancialAccount = null;
 
-if (paidFromAccountNumber) {
+    if (!paidFromAccountNumber) {
+      return res.status(400).json({
+        success: false,
+        message: "Select the actual account used for this payment.",
+      });
+    }
+
+    if (paidFromAccountNumber) {
   selectedFinancialAccount = await FinancialAccount.findOne({
     accountNumber: paidFromAccountNumber,
   });
@@ -658,6 +684,17 @@ if (paidFromAccountNumber) {
   }
 
   paidFromAccountName = selectedFinancialAccount.accountName;
+
+        if (
+        selectedFinancialAccount.status !== "Active" ||
+        !selectedFinancialAccount.linkedChartAccountCode ||
+        isRetiredPostingAccount(selectedFinancialAccount.linkedChartAccountCode)
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Select an active payment account linked to an operating ledger account.",
+        });
+      }
 
   await AccountTransaction.create({
     transactionNumber: `TRN-${Date.now()}`,
@@ -722,15 +759,11 @@ if (paidFromAccountNumber) {
     description: `Pension payable for ${finalEmployeeName}`,
   },
 
-  {
-    accountCode:
-      selectedFinancialAccount?.linkedChartAccountCode ||
-      SYSTEM_ACCOUNTS.CASH_ON_HAND,
+    {
+    accountCode: selectedFinancialAccount.linkedChartAccountCode,
     debit: 0,
     credit: Number(payrollBreakdown.netPay || 0),
-    description: `Payroll paid from ${
-      selectedFinancialAccount?.accountName || "Cash on Hand"
-    }`,
+    description: `Payroll paid from ${selectedFinancialAccount.accountName}`,
   },
 ],
   });

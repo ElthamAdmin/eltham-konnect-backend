@@ -3,7 +3,8 @@ const {
   submitMarketplaceOrder,
   getMyMarketplaceOrders,
   getAllMarketplaceOrders,
-  updateMarketplaceOrderStatus,
+    updateMarketplaceOrderStatus,
+  getMarketplaceReceivingAccounts,
 } = require("../controllers/marketplaceOrderController");
 
 const { protect } = require("../middleware/authMiddleware");
@@ -32,6 +33,12 @@ router.get(
   "/",
   protect,
   getAllMarketplaceOrders
+);
+
+router.get(
+  "/receiving-accounts",
+  protect,
+  getMarketplaceReceivingAccounts
 );
 
 router.put(

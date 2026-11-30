@@ -1,4 +1,8 @@
 const { roundMoney } = require("./money");
+const RETIRED_POSTING_ACCOUNTS = new Set(["1000", "1020"]);
+
+const isRetiredPostingAccount = (accountCode) =>
+  RETIRED_POSTING_ACCOUNTS.has(String(accountCode ?? "").trim());
 
 const validateJournalLines = (lines = []) => {
   if (!Array.isArray(lines) || lines.length < 2) {
@@ -14,6 +18,12 @@ const validateJournalLines = (lines = []) => {
 
     if (!line.accountCode) {
       throw new Error("Each journal line must include an accountCode.");
+    }
+
+        if (isRetiredPostingAccount(line.accountCode)) {
+      throw new Error(
+        `Account ${String(line.accountCode).trim()} is retired for new postings. Select the actual operating account.`
+      );
     }
 
     if (debit < 0 || credit < 0) {
@@ -46,4 +56,5 @@ const validateJournalLines = (lines = []) => {
 
 module.exports = {
   validateJournalLines,
+  isRetiredPostingAccount,
 };

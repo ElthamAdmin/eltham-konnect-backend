@@ -12,7 +12,6 @@ const {
 const { SYSTEM_ACCOUNTS } = require("../services/accountingEngine/accountingConstants");
 
 const SYSTEM_ACCOUNT_DEFINITIONS = [
-  ["1000", "Cash on Hand", "Asset", "Debit", "Cash"],
   ["1010", "NCB Bank", "Asset", "Debit", "Bank"],
   ["1100", "Accounts Receivable", "Asset", "Debit", "Current Asset"],
     [
