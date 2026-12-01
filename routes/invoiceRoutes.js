@@ -6,6 +6,7 @@ const {
   generateCustomerPurchaseInvoice,
   getInvoices,
   getMyInvoices,
+  markInvoiceSent,
   updateInvoicePaymentLink,
   markInvoicePaid,
   updateInvoiceChargesAdjustment,
@@ -43,6 +44,7 @@ router.post("/generate-multiple", generateMultipleInvoice);
 router.post("/generate-customer-purchases", generateCustomerPurchaseInvoice);
 
 router.put("/:invoiceNumber/payment-link", updateInvoicePaymentLink);
+router.put("/:invoiceNumber/mark-sent", markInvoiceSent);
 
 router.put(
   "/:invoiceNumber/apply-points",

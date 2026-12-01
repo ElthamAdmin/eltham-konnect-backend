@@ -301,6 +301,64 @@ const getMyInvoices = async (req, res) => {
   }
 };
 
+const markInvoiceSent = async (req, res) => {
+  try {
+    const invoice = await Invoice.findOne({
+      invoiceNumber: req.params.invoiceNumber,
+    });
+
+    if (!invoice) {
+      return res.status(404).json({ success: false, message: "Invoice not found." });
+    }
+
+    if (invoice.firstSentAt) {
+      return res.json({ success: true, data: invoice });
+    }
+
+    if (
+      !["Unpaid", "Partially Paid", "Paid"].includes(invoice.status) ||
+      !Number.isFinite(invoice.finalTotal) ||
+      invoice.finalTotal < 0
+    ) {
+      return res.status(409).json({
+        success: false,
+        message: "Only a finalized customer invoice can be marked sent.",
+      });
+    }
+
+    const updated = await Invoice.findOneAndUpdate(
+      {
+        _id: invoice._id,
+        firstSentAt: null,
+        status: invoice.status,
+        finalTotal: invoice.finalTotal,
+      },
+      {
+        $set: {
+          firstSentAt: new Date(),
+          sentInvoiceTotal: invoice.finalTotal,
+        },
+      },
+      { new: true }
+    );
+
+    if (!updated) {
+      return res.status(409).json({
+        success: false,
+        message: "The invoice changed. Refresh and check its sent status.",
+      });
+    }
+
+    return res.json({ success: true, data: updated });
+  } catch (error) {
+    console.error("Could not record invoice send date:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Could not record the invoice send date.",
+    });
+  }
+};
+
 const updateInvoicePaymentLink = async (req, res) => {
   try {
     const { invoiceNumber } = req.params;
@@ -828,6 +886,7 @@ module.exports = {
   generateCustomerPurchaseInvoice,
   getInvoices,
   getMyInvoices,
+  markInvoiceSent,
   updateInvoicePaymentLink,
   updateInvoiceChargesAdjustment,
   applyInvoicePointsAdjustment,

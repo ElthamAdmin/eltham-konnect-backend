@@ -699,6 +699,16 @@ journalPostedAt: {
 default: "Unpaid",
   },
 
+    firstSentAt: {
+    type: Date,
+    default: null,
+  },
+
+  sentInvoiceTotal: {
+    type: Number,
+    default: null,
+  },
+
   paymentLink: {
     type: String,
     default: "",
