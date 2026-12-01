@@ -20,6 +20,7 @@ const {
 } = require("../controllers/manifestController");
 
 router.get("/", getManifests);
+router.use("/:manifestNumber/forwarder-pickups", require("./forwarderPickupRoutes"));
 
 router.post("/", createManifest);
 router.post("/:manifestNumber/add-package", addPackageToManifest);
