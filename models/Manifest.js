@@ -52,6 +52,11 @@ const ManifestSchema = new mongoose.Schema(
       default: "",
     },
 
+    forwarderPickupDate: {
+      type: String,
+      default: null,
+    },
+
     flightDate: {
       type: Date,
       default: null,

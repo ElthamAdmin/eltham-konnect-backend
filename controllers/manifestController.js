@@ -355,6 +355,66 @@ const arriveManifest = async (req, res) => {
   }
 };
 
+const recordForwarderPickup = async (req, res) => {
+  try {
+    const pickupDate = readText(req.body?.pickupDate, "Pickup date", 10);
+
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(pickupDate)) {
+      fail("Enter the pickup date in YYYY-MM-DD format.");
+    }
+
+    const parsedDate = new Date(`${pickupDate}T00:00:00.000Z`);
+    if (
+      Number.isNaN(parsedDate.getTime()) ||
+      parsedDate.toISOString().slice(0, 10) !== pickupDate
+    ) {
+      fail("Enter a valid pickup date.");
+    }
+
+    const jamaicaToday = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "America/Jamaica",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(new Date());
+    const dateParts = Object.fromEntries(
+      jamaicaToday.map(({ type, value }) => [type, value])
+    );
+    const today = `${dateParts.year}-${dateParts.month}-${dateParts.day}`;
+
+    if (pickupDate > today) {
+      fail("The pickup date cannot be in the future.");
+    }
+
+    const manifest = await mongoose.connection.transaction(async (session) => {
+      const record = await findManifest(req.params.manifestNumber, session);
+
+      if (!["Arrived Jamaica", "Completed"].includes(record.status)) {
+        fail("Record the shipment arrival before recording forwarder pickup.", 409);
+      }
+
+      if (!record.packages?.length) {
+        fail("This manifest has no packages to record as collected.", 409);
+      }
+
+      if (record.forwarderPickupDate !== pickupDate) {
+        record.forwarderPickupDate = pickupDate;
+        await record.save({ session });
+      }
+
+      return record;
+    });
+
+    return res.json({
+      success: true,
+      message: "Forwarder pickup date saved.",
+      data: manifest,
+    });
+  } catch (error) {
+    return sendError(res, error);
+  }
+};
+
 const getManifests = async (req, res) => {
   try {
     const manifests = await Manifest.find()
@@ -375,5 +435,6 @@ module.exports = {
   updateManifest,
   departManifest,
   arriveManifest,
+  recordForwarderPickup,
   getManifests,
 };
