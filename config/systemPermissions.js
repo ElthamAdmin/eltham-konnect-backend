@@ -8,6 +8,7 @@ const ALL_MODULE_PERMISSIONS = [
   "pos_receipts",
   "customers",
   "manifests",
+  "operationsReports",
   "packages",
   "invoices",
   "prealerts",
@@ -71,6 +72,7 @@ const VALID_SYSTEM_ROLES = [
 ];
 
 const HIGH_RISK_PERMISSIONS = [
+  "operationsReports",
   "users",
   "audit",
   "finance",

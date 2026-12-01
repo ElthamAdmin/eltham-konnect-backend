@@ -253,6 +253,7 @@ app.use("/api/customer-notifications", customerNotificationRoutes);
 app.use("/api/pre-alerts", preAlertRoutes);
 app.use("/api/packages", packageRoutes);
 app.use("/api/manifests", manifestRoutes);
+app.use("/api/operations-reports", require("./routes/operationsReportRoutes"));
 app.use("/api/invoices", invoiceRoutes);
 app.use("/api/support-tickets", supportRoutes);
 app.use("/api/communication", communicationRoutes);
