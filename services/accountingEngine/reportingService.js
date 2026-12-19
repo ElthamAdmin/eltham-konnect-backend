@@ -960,7 +960,115 @@ const buildReportBundle = async (options = {}) => {
       )
     : null;
 
-  const treasury = {
+    // Separate operating cash from retired and inactive accounts.
+  const {
+    isRetiredPostingAccount,
+  } = require("./validationService");
+
+      const cashDetails = [];
+
+  const showCurrentAccountDetails =
+    !filters.branch &&
+    !filters.entityCode &&
+    filters.to === jamaicaDate(new Date());
+
+  const purposes = new Set([
+    "Operating",
+    "Petty Cash",
+    "Float",
+    "Dropbox",
+  ]);
+
+  const operatingCashAndBank = sumMoney(
+    assets,
+    ({ accountCode, amount }) => {
+      if (
+        !cashCodes.has(accountCode) ||
+        isRetiredPostingAccount(accountCode) ||
+        accountMap.get(accountCode)?.status !== "Active"
+      ) {
+        return 0;
+      }
+
+      const links = financialAccounts.filter(
+        (account) =>
+          String(
+            account.linkedChartAccountCode || ""
+          ).trim() === accountCode
+      );
+
+      if (links.length !== 1) {
+        if (amount !== 0) {
+          warn(
+            "CASH_LINK_REVIEW",
+            "Cash balances with missing or shared links were excluded."
+          );
+        }
+
+        return 0;
+      }
+
+            const account = links[0];
+
+      const eligibleOperatingAccount =
+        account.status === "Active" &&
+        ["Cash", "Bank"].includes(account.accountType) &&
+        account.currency === "JMD" &&
+        account.baseCurrency === "JMD" &&
+        !account.isBusinessSavings &&
+        purposes.has(account.accountPurpose);
+
+      const eligibleUSDAccount =
+        account.status === "Active" &&
+        ["Cash", "Bank"].includes(account.accountType) &&
+        account.currency === "USD" &&
+        account.baseCurrency === "JMD";
+
+      if (
+        showCurrentAccountDetails &&
+        (eligibleOperatingAccount || eligibleUSDAccount)
+      ) {
+        cashDetails.push({
+          name:
+            account.accountNickname ||
+            account.accountName,
+
+          currency: account.currency,
+
+          balance: eligibleUSDAccount
+            ? (
+                Number.isFinite(account.currentBalance)
+                  ? roundMoney(account.currentBalance)
+                  : null
+              )
+            : roundMoney(amount),
+        });
+      }
+
+      return (
+        account.status === "Active" &&
+        ["Cash", "Bank"].includes(account.accountType) &&
+        account.currency === "JMD" &&
+        account.baseCurrency === "JMD" &&
+        !account.isBusinessSavings &&
+        purposes.has(account.accountPurpose)
+      )
+        ? amount
+        : 0;
+    }
+  );
+
+    const treasury = {
+    operatingCashAndBank,
+
+    cashDetails: showCurrentAccountDetails
+      ? cashDetails
+      : null,
+
+    excludedCashAndBank: roundMoney(
+      closingCash - operatingCashAndBank
+    ),
+
     cashAndBank: closingCash,
     creditCardOutstanding,
     netTreasuryPosition: roundMoney(

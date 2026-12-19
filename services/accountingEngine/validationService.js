@@ -16,11 +16,15 @@ const validateJournalLines = (lines = []) => {
     const debit = roundMoney(line.debit);
     const credit = roundMoney(line.credit);
 
-    if (!line.accountCode) {
-      throw new Error("Each journal line must include an accountCode.");
+        if (
+      (typeof line.accountCode !== "string" &&
+        typeof line.accountCode !== "number") ||
+      !String(line.accountCode).trim()
+    ) {
+      throw new Error("Each journal line must include a valid accountCode.");
     }
 
-        if (isRetiredPostingAccount(line.accountCode)) {
+    if (isRetiredPostingAccount(line.accountCode)) {
       throw new Error(
         `Account ${String(line.accountCode).trim()} is retired for new postings. Select the actual operating account.`
       );

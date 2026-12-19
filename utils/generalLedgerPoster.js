@@ -125,10 +125,10 @@ const ensureSystemAccounts = async () => {
           accountCategory: account.accountCategory,
           accountType: account.accountType,
           normalBalance: account.normalBalance,
-          status: "Active",
           isSystemAccount: true,
         },
         $setOnInsert: {
+          status: "Active",
           currentBalance: 0,
           openingBalance: 0,
         },
