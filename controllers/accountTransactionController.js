@@ -110,8 +110,23 @@ const createTransaction = async (req, res) => {
 
     const numericAmount = roundMoney(amount);
     const normalizedType = String(transactionType).trim();
-    const postingDate =
-      transactionDate || new Date().toISOString().slice(0, 10);
+        const postingDate =
+      transactionDate ||
+      new Date().toLocaleDateString("sv-SE", {
+        timeZone: "America/Jamaica",
+      });
+
+    if (
+      typeof postingDate !== "string" ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(postingDate) ||
+      !Number.isFinite(Date.parse(postingDate)) ||
+      new Date(postingDate).toISOString().slice(0, 10) !== postingDate
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Enter a valid transaction date.",
+      });
+    }
 
     if (numericAmount <= 0) {
       return res.status(400).json({
@@ -154,6 +169,7 @@ if (normalizedType === "Deposit" || normalizedType === "Owner Deposit") {
     amount: numericAmount,
     reference: reference || normalizedType,
     notes: notes || "",
+    transactionDate: postingDate,
     user: req.user,
   });
 }
@@ -164,6 +180,7 @@ if (normalizedType === "Withdrawal" || normalizedType === "Owner Drawing") {
     amount: numericAmount,
     reference: reference || normalizedType,
     notes: notes || "",
+    transactionDate: postingDate,
     user: req.user,
   });
 }
@@ -226,8 +243,23 @@ const createTransfer = async (req, res) => {
     }
 
     const numericAmount = roundMoney(amount);
-    const postingDate =
-      transactionDate || new Date().toISOString().slice(0, 10);
+        const postingDate =
+      transactionDate ||
+      new Date().toLocaleDateString("sv-SE", {
+        timeZone: "America/Jamaica",
+      });
+
+    if (
+      typeof postingDate !== "string" ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(postingDate) ||
+      !Number.isFinite(Date.parse(postingDate)) ||
+      new Date(postingDate).toISOString().slice(0, 10) !== postingDate
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Enter a valid transaction date.",
+      });
+    }
 
     if (numericAmount <= 0) {
       return res.status(400).json({
@@ -273,7 +305,8 @@ const createTransfer = async (req, res) => {
   amount: numericAmount,
   reference: transferRef,
   notes: notes || "",
-  user: req.user,
+  transactionDate: postingDate,
+    user: req.user,
 });
 
     const transferOut = await AccountTransaction.create({
