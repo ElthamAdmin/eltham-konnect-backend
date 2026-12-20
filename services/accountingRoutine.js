@@ -42,7 +42,7 @@ function schedule(year){
 const money=n=>Math.round(Number(n||0)*100);
 const hash=value=>crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const normalize=s=>String(s||"").trim().toUpperCase();
-function reconcile(invoices,history,entries,customers,logs,markets){
+function reconcile(invoices,history,entries,customers,logs,markets,accounts=new Set()){
  const rows=[],refs=new Map(),live=new Map(),net=new Map();
  for(const c of customers)live.set(c.ekonId,c.pointsBalance);
  for(const h of history){
@@ -71,7 +71,7 @@ function reconcile(invoices,history,entries,customers,logs,markets){
   const prefix=[id,customer,i.status,points,i.finalTotal,i.posDiscountAmount,i.createdAt];
   if(points!==logged||red.some(h=>h.customerEkonId!==customer)){
    const eligible=i.status==="Paid"&&points>0&&Number.isSafeInteger(points)&&!matched.length&&live.has(customer)&&/^2026-/.test(i.createdAt);
-   row("Points",id,"Invoice "+points+" pts • history "+logged+" pts • "+customer+" • "+i.status,prefix.concat(matched.map(h=>String(h._id)).sort()),{customer,eligible,points:eligible?-points:0,invoiceDate:String(i.createdAt||"").slice(0,10)});
+   row("Points",id,"Invoice "+points+" pts • history "+logged+" pts • "+customer+" • "+i.status,prefix.concat(matched.map(h=>String(h._id)).sort()),{customer,live:live.get(customer),net:net.get(customer)||0,eligible,points:eligible?-points:0,invoiceDate:String(i.createdAt||"").slice(0,10)});
   }
   const candidates=[...new Set([...(index.get(ref)||[]),numbered.get(i.journalEntryNumber)].filter(Boolean))];
   const linked=candidates.filter(j=>j.entryNumber===i.journalEntryNumber||normalize(j.reference)===ref);
@@ -85,11 +85,14 @@ function reconcile(invoices,history,entries,customers,logs,markets){
    const known=posted.some(j=>j.entryNumber===i.journalEntryNumber);
    const why=known?"AR less invoice JMD "+gap/100+(gap>0&&gap===money(i.posDiscountAmount)?" • matches discount":gap>0&&gap===money(points)?" • matches points value":""):"Original journal link missing";
    row("Ledger",id,why+" • invoice JMD "+i.finalTotal,[prefix,ids],{journals:ids.join(" / "),gapJMD:known?gap/100:null});
+   const item=rows.at(-1);
+   Object.assign(item,assess(i,candidates,accounts,points!==logged||red.some(h=>h.customerEkonId!==customer)));
+   item.signature=hash([item.signature,item.assessment,item.verified,i.amountPaid,i.entityCode,candidates.slice().sort((a,b)=>String(a.entryNumber).localeCompare(String(b.entryNumber)))]);
   }
  }
  for(const id of new Set([...net.keys(),...live.keys()])){
   const balance=live.get(id),prior=net.get(id)||0;
-  if(balance!==prior)row("Balance",id,"Live "+(balance??"missing")+" • history "+prior+" • difference "+(balance==null?"unknown":balance-prior),[balance,prior]);
+  if(balance!==prior)row("Balance",id,"Live "+(balance??"missing")+" • history "+prior+" • difference "+(balance==null?"unknown":balance-prior),[balance,prior],{live:balance,net:prior});
  }
  for(const id of new Set(logs.map(l=>l.invoiceNumber).filter(Boolean))){
   const i=observed.get(id)||markets.find(m=>m.invoiceNumber===id);
@@ -99,16 +102,15 @@ function reconcile(invoices,history,entries,customers,logs,markets){
   row("Marketplace",m.invoiceNumber,"Order "+m.orderNumber+" • discount JMD "+m.discount,[m.status,m.discount],{journals:entries.filter(j=>j.reference===m.orderNumber).map(j=>j.entryNumber).join(" / ")});
  return rows;
 }
-async function scan(){
- const [history,entries,customers,logs,markets]=await Promise.all([
- History.find({},"customerEkonId points reference action").lean(),
- Journal.find({},"entryNumber reference sourceModule memo status reversedAt reversalEntryNumber lines.accountCode lines.description lines.debit lines.credit").lean(),
- Customer.find({},"ekonId pointsBalance").lean(),
- Log.find({actionType:"Discount Authorization",createdAt:{$gte:new Date("2026-01-01T05:00Z"),$lt:new Date("2027-01-01T05:00Z")}},"invoiceNumber amount").lean(),
- Market.find({$or:[{discount:{$gt:0}},{posDiscountAmount:{$gt:0}}]},"invoiceNumber orderNumber discount createdAt status posDiscountAmount posDiscountAppliedAt").lean()
- ]);
- const invoices=await Invoice.find({$or:[{createdAt:/^2026-/,pointsRedeemed:{$gt:0}},{invoiceNumber:{$in:logs.map(l=>l.invoiceNumber)}},{posDiscountAppliedAt:{$gte:new Date("2026-01-01T05:00Z"),$lt:new Date("2027-01-01T05:00Z")}}]},"invoiceNumber customerEkonId status pointsRedeemed posDiscountAmount finalTotal createdAt journalEntryNumber posDiscountAppliedAt").lean();
- return reconcile(invoices,history,entries,customers,logs,markets);
+async function scan(session=null){
+ const linked=await require("../models/FinancialAccount").find({accountType:{$in:["Cash","Bank"]}},"linkedChartAccountCode").session(session).lean();
+ const history=await History.find({},"customerEkonId points reference action").session(session).lean();
+ const entries=await Journal.find({},"entryNumber entityId entityCode reference sourceModule memo status reversedAt reversalEntryNumber lines.accountCode lines.description lines.debit lines.credit").session(session).lean();
+ const customers=await Customer.find({},"ekonId pointsBalance").session(session).lean();
+ const logs=await Log.find({actionType:"Discount Authorization",createdAt:{$gte:new Date("2026-01-01T05:00Z"),$lt:new Date("2027-01-01T05:00Z")}},"invoiceNumber amount").session(session).lean();
+ const markets=await Market.find({$or:[{discount:{$gt:0}},{posDiscountAmount:{$gt:0}}]},"invoiceNumber orderNumber discount createdAt status posDiscountAmount posDiscountAppliedAt").session(session).lean();
+ const invoices=await Invoice.find({$or:[{createdAt:/^2026-/,pointsRedeemed:{$gt:0}},{invoiceNumber:{$in:logs.map(l=>l.invoiceNumber)}},{posDiscountAppliedAt:{$gte:new Date("2026-01-01T05:00Z"),$lt:new Date("2027-01-01T05:00Z")}}]},"invoiceNumber customerEkonId status pointsRedeemed posDiscountAmount finalTotal createdAt journalEntryNumber amountPaid entityCode entityId posDiscountAppliedAt").session(session).lean();
+ return reconcile(invoices,history,entries,customers,logs,markets,new Set(linked.map(x=>x.linkedChartAccountCode)));
 }
 router.use(protect,requireAdmin,(req,res,next)=>{res.set("Cache-Control","private, no-store");next()});
 const handle=fn=>async(req,res)=>{try{await fn(req,res)}catch(e){if(!e.status)console.error("EK routine",e.message);res.status(e.status||500).json({message:e.status?e.message:"Unable to load or save. Refresh to check the result."})}};
@@ -149,5 +151,76 @@ router.post("/",handle(async(req,res)=>{
  check(result,"Changed by another session. Refresh first.");res.json({ok:true});
  }catch(e){if(e.code===11000)check(false,"Already saved. Refresh first.");throw e}
 }));
+function assess(i,js,accounts,missing){
+ const original=js.filter(j=>j.sourceModule==="Invoices"&&normalize(j.reference)===normalize(i.invoiceNumber));
+ const payments=js.filter(j=>j.sourceModule==="POS"&&normalize(j.reference)===normalize("Shipping invoice "+i.invoiceNumber));
+ const netAR=j=>j.lines.reduce((s,l)=>s+(l.accountCode===A.ACCOUNTS_RECEIVABLE?money(l.debit)-money(l.credit):0),0);
+ const amounts="Invoice JMD "+i.finalTotal+" · issue AR "+(original.length===1?netAR(original[0])/100:"unknown")+" · payment AR "+(payments.length===1?-netAR(payments[0])/100:"unknown");
+ const block=why=>({verified:false,assessment:amounts+" · "+why});
+ if(original.length!==1||payments.length!==1||js.length!==2)return block("Requires one unique issue and payment pair");
+ const [a,b]=[original[0],payments[0]],n=money(i.finalTotal);
+ if(!a.entryNumber||!b.entryNumber||a.entryNumber===b.entryNumber||i.journalEntryNumber||js.some(j=>j.status!=="Posted"||j.reversedAt||j.reversalEntryNumber))return block("Check links or journal status");
+ if(!i.entityCode||js.some(j=>j.entityCode!==i.entityCode||String(j.entityId||"")!==String(i.entityId||"")))return block("Business identity unconfirmed");
+ if(missing||i.status!=="Paid"||!/^2026-/.test(i.createdAt)||n<=0||money(i.amountPaid)!==n||i.posDiscountAmount)return block("Check payment, date, points or discount");
+ const exact=x=>Number.isFinite(x)&&Number.isSafeInteger(n)&&Math.abs(x*100-n)<0.000001;
+ const pair=(j,d,c)=>j.lines.length===2&&j.lines.some(l=>d(l.accountCode)&&exact(l.debit)&&l.credit===0)&&j.lines.some(l=>l.accountCode===c&&exact(l.credit)&&l.debit===0);
+ if(!exact(i.finalTotal)||!exact(i.amountPaid)||!pair(a,x=>x===A.ACCOUNTS_RECEIVABLE,A.SHIPPING_REVENUE)||!pair(b,x=>x&&accounts.has(x)&&![A.ACCOUNTS_RECEIVABLE,A.SHIPPING_REVENUE].includes(x),A.ACCOUNTS_RECEIVABLE))return block("Check accounts and amounts");
+ return {verified:true,assessment:amounts+" · matched "+a.entryNumber+" / "+b.entryNumber+" · "+i.entityCode};
+}
+const secret=crypto.randomBytes(32);
+async function prepare(rows,actor,session=null){
+ check(Array.isArray(rows)&&rows.length&&rows.length<=100&&new Set(rows.map(x=>x?.key)).size===rows.length,"Select 1–100 distinct items.");
+ const items=await scan(session);
+ const by=new Map(items.map(i=>[i.key,i]));
+ const states=await State.find({_id:/^H\//}).session(session).lean();
+ const prior=new Map(states.map(s=>[s._id,s]));
+ const changes=rows.map(x=>{
+  const i=by.get(x?.key),s=prior.get(x?.key);
+  check(i&&(i.verified||i.eligible)&&x.signature===i.signature&&x.revision===(s?.revision||0)&&!(s?.done&&s.signature===i.signature),"Selection changed or already approved. Refresh.");
+  const note=typeof x.note==="string"?x.note.trim():"";
+  check(note.length>=5&&note.length<=500,"Enter evidence of 5 to 500 characters for "+i.id);
+  const change={key:i.key,invoice:i.id,revision:x.revision,signature:i.signature,note,source:[i.detail,i.assessment,i.journals].filter(Boolean).join(" · ")};
+  if(i.eligible){
+   const d=x.activityDate;
+   check(typeof d==="string"&&/^2026-\d\d-\d\d$/.test(d)&&Number.isFinite(Date.parse(d))&&iso(new Date(d))===d&&d>=i.invoiceDate&&d<=today(),"Verify the 2026 redemption date for "+i.id);
+   Object.assign(change,{customer:i.customer,activityDate:d,points:i.points});
+  }
+  return change;
+ });
+ const impact=[...new Set(changes.map(c=>c.customer).filter(Boolean))].map(customer=>{
+  const i=items.find(x=>x.eligible&&x.customer===customer);
+  const same=items.filter(x=>x.eligible&&x.customer===customer);
+  const previous=same.filter(x=>{const s=prior.get(x.key);return s?.done&&s.signature===x.signature}).reduce((s,x)=>s+x.points,0);
+  const delta=changes.filter(x=>x.customer===customer).reduce((s,x)=>s+x.points,0);
+  const after=i.net+previous+delta;
+  check([i.live,i.net,delta,after].every(Number.isSafeInteger),"Missing customer figures for "+customer);
+  return {customer,live:i.live,recorded:i.net,previous,delta,after,gap:i.live-after};
+ });
+ return {actor,changes,impact};
+}
+function token(plan,time){return crypto.createHmac("sha256",secret).update(JSON.stringify([plan,time])).digest("hex")}
+router.post("/bulk",handle(async(req,res)=>{
+ const {rows,action,time,proof}=req.body||{},actor=String(req.user.userId||req.user._id||"");
+ check(actor,"Missing admin identity.");
+ if(action==="preview"){
+  const plan=await prepare(rows,actor),stamp=Date.now();
+  return res.json({...plan,time:stamp,proof:token(plan,stamp)});
+ }
+ check(action==="confirm"&&Number.isSafeInteger(time)&&time<=Date.now()&&Date.now()-time<600000,"Preview again within ten minutes.");
+ const batchId=crypto.randomUUID();
+ try{
+ await mongoose.connection.transaction(async session=>{
+  const plan=await prepare(rows,actor,session);
+  check(proof===token(plan,time),"Data or session changed. Preview again.");
+  for(const c of plan.changes){
+   const event={...c,actor,batchId,name:req.user.fullName||req.user.email||actor,at:new Date(),done:true,impact:plan.impact.find(v=>v.customer===c.customer)};
+   const saved=await State.findOneAndUpdate({_id:c.key,revision:c.revision},{$inc:{revision:1},$set:{done:true,signature:c.signature},$push:{events:event}},{session,new:true,upsert:c.revision===0}).lean();
+   check(saved,"Concurrent change. Refresh before retrying.");
+  }
+ },{readConcern:{level:"snapshot"},writeConcern:{w:"majority"}});
+ }catch(e){if(e.code===11000)check(false,"Already saved. Refresh.");throw e}
+ res.json({batchId,count:rows.length});
+}));
+
 module.exports=router;
 module.exports.testHelpers={schedule,reconcile};
