@@ -443,6 +443,12 @@ const cashOutInvoice = async (req, res) => {
           );
         }
 
+        if (invoiceType === "Marketplace" && (receivingAccount.currency !== "JMD" ||
+            !["Cash","Bank"].includes(receivingAccount.accountType) ||
+            !["Cash","Bank Transfer","Card"].includes(paymentMethod) ||
+            (paymentMethod === "Cash") !== (receivingAccount.accountType === "Cash"))) {
+          fail("Match the payment method to a JMD cash or bank account.");
+        }
         if (!receivingAccount.linkedChartAccountCode) {
           fail(
             "Selected financial account is not linked to the Chart of Accounts."
@@ -778,9 +784,10 @@ if (handoverTrackingNumbers.length) {
           session,
         });
 
+        const postingDate = getDateString();
         const journalEntry = await postJournalEntry({
           session,
-          entryDate: getDateString(),
+          entryDate: postingDate,
           reference:
             `${invoiceType} invoice ${invoiceNumber}`,
           sourceModule: "POS",
@@ -808,7 +815,11 @@ if (handoverTrackingNumbers.length) {
           ],
         });
 
-                if (invoiceType === "Shipping") {
+        if (invoiceType === "Marketplace") {
+          await require("./marketplaceOrderController").postInvoiceSale(
+            invoice, req, session, postingDate, journalEntry, paymentMethod, existingPaid);
+        }
+        if (invoiceType === "Shipping") {
           invoice.paymentHistory = invoice.paymentHistory || [];
 
           invoice.paymentHistory.push({

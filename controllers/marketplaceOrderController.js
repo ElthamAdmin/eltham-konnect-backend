@@ -1,3 +1,6 @@
+const MarketplaceInvoice = require("../models/MarketplaceInvoice");
+const AccountTransaction = require("../models/AccountTransaction");
+const conflict = message => { throw Object.assign(new Error(message), {statusCode:409}); };
 const MarketplaceOrder = require("../models/MarketplaceOrder");
 const MarketplaceCart = require("../models/MarketplaceCart");
 const MarketplaceProduct = require("../models/MarketplaceProduct");
@@ -10,7 +13,7 @@ const {
 
 const {
   postJournalEntry,
-  ensureSystemAccounts,
+
   SYSTEM_ACCOUNTS,
 } = require("../utils/generalLedgerPoster");
 
@@ -23,7 +26,7 @@ const getCustomerKey = (req) =>
 
 const createOrderNumber = () => `MKT-${Date.now()}`;
 
-const deductInventoryForOrder = async (order) => {
+const deductInventoryForOrder = async (order, session) => {
   if (order.inventoryDeducted) {
     return order;
   }
@@ -33,13 +36,14 @@ const deductInventoryForOrder = async (order) => {
   for (const item of order.items) {
     const product = await MarketplaceProduct.findOne({
       itemNumber: item.itemNumber,
-    });
+    }).session(session);
 
     if (!product) {
       throw new Error(`Product not found: ${item.itemNumber}`);
     }
 
     const quantityOrdered = Number(item.quantity || 0);
+    if (!Number.isSafeInteger(quantityOrdered) || quantityOrdered < 1) conflict("Check item quantity.");
 
     if (Number(product.quantityInStock || 0) < quantityOrdered) {
       throw new Error(
@@ -54,7 +58,7 @@ const deductInventoryForOrder = async (order) => {
       product.status = "Out of Stock";
     }
 
-    await product.save();
+    await product.save({session});
 
     totalCOGS += Number(product.costPrice || 0) * quantityOrdered;
   }
@@ -67,19 +71,19 @@ const deductInventoryForOrder = async (order) => {
   return order;
 };
 
-const postMarketplaceAccountingForOrder = async (order, req) => {
+const postMarketplaceAccountingForOrder = async (order, req, session, postingDate, saleAmount) => {
   if (order.accountingPosted) {
     return order;
   }
 
-  const saleAmount = Number(order.subtotal || 0);
+
   const cogsAmount = Number(order.costOfGoodsSold || 0);
 
-  if (saleAmount <= 0) {
+  if (!Number.isFinite(saleAmount) || saleAmount <= 0) {
     throw new Error("Marketplace sale amount must be greater than zero.");
   }
 
-  await ensureSystemAccounts();
+
 
   const lines = [
     {
@@ -114,7 +118,7 @@ const postMarketplaceAccountingForOrder = async (order, req) => {
   }
 
   const journalEntry = await postJournalEntry({
-    entryDate: new Date().toISOString().slice(0, 10),
+    session, entryDate: postingDate,
     memo: `Marketplace order accounting posted for ${order.orderNumber}`,
     reference: order.orderNumber,
     sourceModule: "Marketplace",
@@ -130,13 +134,13 @@ const postMarketplaceAccountingForOrder = async (order, req) => {
   return order;
 };
 
-const loadMarketplaceReceivingAccounts = async () => {
+const loadMarketplaceReceivingAccounts = async (session = null) => {
   const accounts = await FinancialAccount.find({
     status: "Active",
     accountType: { $in: ["Bank", "Cash"] },
     currency: "JMD",
   })
-    .select("accountNumber accountName linkedChartAccountCode branch")
+    .session(session).select("accountNumber accountName accountType linkedChartAccountCode branch")
     .sort({ accountName: 1, accountNumber: 1 })
     .lean();
 
@@ -150,7 +154,7 @@ const loadMarketplaceReceivingAccounts = async () => {
     accountCategory: "Asset",
     normalBalance: "Debit",
   })
-    .select("accountCode")
+    .session(session).select("accountCode")
     .lean();
 
   const validCodes = new Set(chartAccounts.map((account) => account.accountCode));
@@ -178,7 +182,7 @@ const getMarketplaceReceivingAccounts = async (req, res) => {
   }
 };
 
-const postMarketplacePaymentForOrder = async (order, req, receivingAccount) => {
+const postMarketplacePaymentForOrder = async (order, req, receivingAccount, session, postingDate) => {
   if (order.paymentPosted) {
     return order;
   }
@@ -189,10 +193,10 @@ const postMarketplacePaymentForOrder = async (order, req, receivingAccount) => {
     throw new Error("Marketplace payment amount must be greater than zero.");
   }
 
-  await ensureSystemAccounts();
+
 
   const journalEntry = await postJournalEntry({
-    entryDate: new Date().toISOString().slice(0, 10),
+    session, entryDate: postingDate,
     memo: `Marketplace payment received for ${order.orderNumber}`,
     reference: `${order.orderNumber}-PAYMENT`,
     sourceModule: "Marketplace",
@@ -217,16 +221,16 @@ const postMarketplacePaymentForOrder = async (order, req, receivingAccount) => {
   order.paymentPosted = true;
   order.paymentPostedAt = new Date();
   order.paymentJournalEntryNumber = journalEntry?.entryNumber || "";
-  order.paymentMethod = req.body?.paymentMethod || "Cash";
+  order.paymentMethod = receivingAccount.accountType === "Cash" ? "Cash" : "Bank Transfer";
 
   return order;
 };
 
-const syncAssociateInventoryAfterSale = async (order) => {
+const syncAssociateInventoryAfterSale = async (order, session) => {
   for (const item of order.items) {
     const associateItem = await AmazonAssociateItem.findOne({
       itemNumber: item.itemNumber,
-    });
+    }).session(session);
 
     if (!associateItem) continue;
 
@@ -251,7 +255,7 @@ const syncAssociateInventoryAfterSale = async (order) => {
       Number(associateItem.totalProfit || 0) +
       (lineRevenue - estimatedCost);
 
-    await associateItem.save();
+    await associateItem.save({session});
   }
 };
 
@@ -394,72 +398,39 @@ const updateMarketplaceOrderStatus = async (req, res) => {
       });
     }
 
-    const order = await MarketplaceOrder.findOne({ orderNumber });
-
-    if (!order) {
-      return res.status(404).json({
-        success: false,
-        message: "Marketplace order not found",
-      });
-    }
-
-            if (status === "Paid") {
-      try {
-        let receivingAccount;
-
-        if (!order.paymentPosted) {
-          const requestedAccount = String(
-            req.body?.receivingAccountNumber || ""
-          ).trim();
-
-          const accounts = await loadMarketplaceReceivingAccounts();
-          receivingAccount = accounts.find(
-            (account) => account.accountNumber === requestedAccount
-          );
-
-          if (!receivingAccount) {
-            return res.status(400).json({
-              success: false,
-              message: "Select the active JMD bank or cash account that received the payment.",
-            });
-          }
-        }
-
-        if (!order.inventoryDeducted) {
-          await deductInventoryForOrder(order);
-        }
-
-        if (!order.accountingPosted) {
-          await postMarketplaceAccountingForOrder(order, req);
-        }
-
-        if (!order.paymentPosted) {
-          await postMarketplacePaymentForOrder(order, req, receivingAccount);
-        }
-
-        await syncAssociateInventoryAfterSale(order);
-      } catch (postingError) {
-        console.error("Marketplace paid posting error:", postingError);
-
-        return res.status(400).json({
-          success: false,
-          message:
-            postingError.message ||
-            "Marketplace order could not be marked paid because inventory or accounting posting failed.",
-        });
+    const order = await MarketplaceOrder.db.transaction(async session => {
+      const current = await MarketplaceOrder.findOne({orderNumber}).session(session);
+      if (!current) conflict("Order missing.");
+      if (status === "Paid") {
+        assertUnposted(current);
+        if (await MarketplaceInvoice.exists({orderNumber}).session(session))
+          conflict("An invoice already exists. Check its balance and use POS.");
+        const accounts = await loadMarketplaceReceivingAccounts(session);
+        const account = accounts.find(a => a.accountNumber === req.body.receivingAccountNumber);
+        if (!account) conflict("Select an active JMD bank or cash account.");
+        const date = new Date().toLocaleDateString("sv-SE", { timeZone: "America/Jamaica" });
+        await postMarketplacePaymentForOrder(current, req, account, session, date);
+        await recordSale(current, req, session, date, current.subtotal);
+        await AccountTransaction.create([{
+          transactionNumber: "TRN-MKT-"+orderNumber,
+          accountNumber: account.accountNumber, accountName: account.accountName,
+          linkedChartAccountCode: account.linkedChartAccountCode,
+          journalEntryNumber: current.paymentJournalEntryNumber,
+          ledgerReference: current.paymentJournalEntryNumber, transactionType: "Deposit",
+          amount: current.subtotal, paymentMethod: current.paymentMethod,
+          customerName: current.customerName, customerEkonId: current.customerEkonId,
+          reference: orderNumber
+        }], {session});
+      } else if ((current.paymentPosted || current.accountingPosted) && ["Cancelled","Approved","Pending Review","Awaiting Payment"].includes(status)) {
+        conflict("Review the posted payment before changing this status.");
       }
-    }
-
-    order.status = status;
-
-    order.statusHistory.push({
-      status,
-      note: note || "",
-      updatedBy: req.user?.fullName || req.user?.name || req.user?.email || "System User",
-      updatedAt: new Date(),
+      if (["Completed","Out For Delivery"].includes(status) && !current.paymentPosted)
+        conflict("Confirm the full payment before handing over this order.");
+      current.status = status;
+      current.statusHistory.push({status,note:note||"",updatedBy:req.user?.fullName||req.user?.email||"Staff",updatedAt:new Date()});
+      await current.save({session});
+      return current;
     });
-
-    await order.save();
 
     res.json({
       success: true,
@@ -467,6 +438,7 @@ const updateMarketplaceOrderStatus = async (req, res) => {
       data: order,
     });
   } catch (error) {
+    if (error.statusCode) return res.status(error.statusCode).json({success:false,message:error.message});
     console.error("Update marketplace order error:", error);
     res.status(500).json({
       success: false,
@@ -475,7 +447,45 @@ const updateMarketplaceOrderStatus = async (req, res) => {
   }
 };
 
+function assertUnposted(order) {
+  if (!order || !order.items.length || order.paymentPosted || order.inventoryDeducted ||
+      order.accountingPosted || ["Paid","Cancelled","Completed"].includes(order.status))
+    conflict("Review order status, stock and previous postings before collecting.");
+}
+
+async function recordSale(order, req, session, date, amount) {
+  await deductInventoryForOrder(order, session);
+  order.grossProfit = amount - order.costOfGoodsSold;
+  await postMarketplaceAccountingForOrder(order, req, session, date, amount);
+  await syncAssociateInventoryAfterSale(order, session);
+}
+
+async function postInvoiceSale(invoice, req, session, date, journal, method, previousPaid) {
+  const order = await MarketplaceOrder.findOne({orderNumber:invoice.orderNumber}).session(session);
+  if (!order || order.customerKey !== invoice.customerKey || order.subtotal !== invoice.subtotal ||
+      await MarketplaceInvoice.countDocuments({orderNumber:invoice.orderNumber}).session(session) !== 1)
+    conflict("Review the order and invoice match.");
+  if (previousPaid === 0) {
+    assertUnposted(order);
+    await recordSale(order, req, session, date, invoice.finalTotal);
+  } else if (!order.inventoryDeducted || !order.accountingPosted || order.paymentPosted ||
+             order.status === "Cancelled" || !order.journalEntryNumber) {
+    conflict("Review existing partial payments and stock before collecting.");
+  }
+  if (invoice.status === "Paid") {
+    order.paymentPosted = true;
+    order.paymentPostedAt = new Date();
+    order.paymentMethod = method;
+    order.paymentJournalEntryNumber = journal.entryNumber;
+    order.status = "Paid";
+    order.statusHistory.push({status:"Paid",note:"POS "+invoice.invoiceNumber,
+      updatedBy:req.user?.fullName||"Staff",updatedAt:new Date()});
+  }
+  await order.save({session});
+}
+
 module.exports = {
+  postInvoiceSale,
   submitMarketplaceOrder,
   getMyMarketplaceOrders,
   getAllMarketplaceOrders,

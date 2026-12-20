@@ -114,12 +114,14 @@ const getStatutoryRuleForDate = async (dateValue) => {
   await ensureDefaultPayrollRules();
   const payrollDate = normalizePayrollDate(dateValue);
 
-  const rule = await PayrollStatutoryRule.findOne({
+  const matches = await PayrollStatutoryRule.find({
     countryCode: "JM",
     status: "Active",
     effectiveFrom: { $lte: payrollDate },
     $or: [{ effectiveTo: null }, { effectiveTo: { $gte: payrollDate } }],
-  }).sort({ effectiveFrom: -1 });
+  }).limit(2);
+  if (matches.length > 1) throw new Error("Multiple active Jamaican payroll rules cover this pay date. Resolve the overlap before calculating payroll.");
+  const rule = matches[0];
 
   if (!rule) {
     throw new Error(

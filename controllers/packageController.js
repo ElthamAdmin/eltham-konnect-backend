@@ -579,6 +579,9 @@ const createPackage = async (req, res) => {
       });
     }
 
+    if (status === "Delivered") return res.status(409).json({
+      success:false,message:"Receive the package first and verify payment before delivery."
+    });
     const packageStatus = status || "At Warehouse";
     const now = new Date();
     const addedByDetails = getRequestUserDetails(req);
@@ -855,6 +858,14 @@ const savePackageStatusAction = async ({
         continue;
       }
 
+      if (status === "Delivered") {
+        const paid = pkg.status === "Ready for Pickup" && await require("../models/Invoice").exists({
+          customerEkonId: pkg.customerEkonId, "packages.trackingNumber": pkg.trackingNumber,
+          status: "Paid", balanceDue: 0
+        }).session(session);
+        if (!paid) fail("Check readiness and full payment for " + pkg.trackingNumber +
+          ". Use POS for package-level payment and pickup.",409);
+      }
       const previousStatus = pkg.status;
       const correction =
         previousStatus === "Delivered" && status !== "Delivered";

@@ -126,4 +126,5 @@ const MarketplaceInvoiceSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+MarketplaceInvoiceSchema.set("optimisticConcurrency", true);
 module.exports = mongoose.model("MarketplaceInvoice", MarketplaceInvoiceSchema);

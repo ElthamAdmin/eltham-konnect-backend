@@ -9,60 +9,55 @@ const generateMarketplaceInvoice = async (req, res) => {
     const { orderNumber } = req.params;
     const { deliveryFee = 0, discount = 0 } = req.body;
 
-    const order = await MarketplaceOrder.findOne({ orderNumber });
+    const invoice = await MarketplaceOrder.db.transaction(async session => {
+      const order = await MarketplaceOrder.findOne({ orderNumber }).session(session);
 
-    if (!order) {
-      return res.status(404).json({
-        success: false,
-        message: "Marketplace order not found",
+      if (!order || order.paymentPosted || order.accountingPosted || order.inventoryDeducted ||
+          ["Paid","Cancelled","Completed"].includes(order.status) ||
+          await MarketplaceInvoice.exists({orderNumber}).session(session))
+        throw Object.assign(Error("Check order status, invoice and payment history."),{statusCode:409});
+
+      const subtotal = Number(order.subtotal || 0);
+      const finalTotal = Math.max(
+        0,
+        subtotal + Number(deliveryFee || 0) - Number(discount || 0)
+      );
+
+      if (!(finalTotal > 0) || Number(deliveryFee)<0 || Number(discount)<0)
+        throw Object.assign(Error("Check invoice charges."),{statusCode:400});
+      const [invoice] = await MarketplaceInvoice.create([{
+        invoiceNumber: createInvoiceNumber(),
+        orderNumber: order.orderNumber,
+        customerKey: order.customerKey,
+        customerName: order.customerName,
+        customerEkonId: order.customerEkonId,
+        items: order.items,
+        subtotal,
+        deliveryFee: Number(deliveryFee || 0),
+        discount: Number(discount || 0),
+        finalTotal,
+        status: "Unpaid", balanceDue:finalTotal,
+      }],{session});
+
+      order.status = "Awaiting Payment";
+      order.statusHistory.push({
+        status: "Awaiting Payment",
+        note: `Marketplace invoice ${invoice.invoiceNumber} generated`,
+        updatedBy: req.user?.fullName || req.user?.name || req.user?.email || "System User",
+        updatedAt: new Date(),
       });
-    }
 
-    const existingInvoice = await MarketplaceInvoice.findOne({ orderNumber });
+      await order.save({session});
+      return invoice;
 
-    if (existingInvoice) {
-      return res.status(400).json({
-        success: false,
-        message: "A marketplace invoice already exists for this order",
-      });
-    }
-
-    const subtotal = Number(order.subtotal || 0);
-    const finalTotal = Math.max(
-      0,
-      subtotal + Number(deliveryFee || 0) - Number(discount || 0)
-    );
-
-    const invoice = await MarketplaceInvoice.create({
-      invoiceNumber: createInvoiceNumber(),
-      orderNumber: order.orderNumber,
-      customerKey: order.customerKey,
-      customerName: order.customerName,
-      customerEkonId: order.customerEkonId,
-      items: order.items,
-      subtotal,
-      deliveryFee: Number(deliveryFee || 0),
-      discount: Number(discount || 0),
-      finalTotal,
-      status: "Unpaid",
     });
-
-    order.status = "Awaiting Payment";
-    order.statusHistory.push({
-      status: "Awaiting Payment",
-      note: `Marketplace invoice ${invoice.invoiceNumber} generated`,
-      updatedBy: req.user?.fullName || req.user?.name || req.user?.email || "System User",
-      updatedAt: new Date(),
-    });
-
-    await order.save();
-
     res.status(201).json({
       success: true,
       message: "Marketplace invoice generated successfully",
       data: invoice,
     });
   } catch (error) {
+    if (error.statusCode) return res.status(error.statusCode).json({success:false,message:error.message});
     console.error("Generate marketplace invoice error:", error);
     res.status(500).json({
       success: false,
@@ -146,89 +141,9 @@ const updateMarketplaceInvoicePaymentLink = async (req, res) => {
   }
 };
 
-const markMarketplaceInvoicePaid = async (req, res) => {
-  try {
-    const { invoiceNumber } = req.params;
-
-    const invoice = await MarketplaceInvoice.findOne({ invoiceNumber });
-
-    if (!invoice) {
-      return res.status(404).json({
-        success: false,
-        message: "Marketplace invoice not found",
-      });
-    }
-
-    if (invoice.status === "Paid") {
-      return res.status(400).json({
-        success: false,
-        message: "Marketplace invoice is already marked as paid",
-      });
-    }
-
-    for (const invoiceItem of invoice.items || []) {
-      const product = await AmazonAssociateItem.findOne({
-        itemNumber: invoiceItem.itemNumber,
-        productType: "EK Inventory",
-      });
-
-      if (!product) continue;
-
-      const quantitySold = Number(invoiceItem.quantity || 0);
-      const sellingPrice = Number(invoiceItem.sellingPrice || 0);
-      const costPrice = Number(product.costPrice || 0);
-      const lineRevenue = Number(invoiceItem.lineTotal || sellingPrice * quantitySold);
-      const lineProfit = (sellingPrice - costPrice) * quantitySold;
-
-      product.quantityInStock = Math.max(
-        0,
-        Number(product.quantityInStock || 0) - quantitySold
-      );
-
-      product.unitsSold = Number(product.unitsSold || 0) + quantitySold;
-      product.totalRevenue = Number(product.totalRevenue || 0) + lineRevenue;
-      product.totalProfit = Number(product.totalProfit || 0) + lineProfit;
-
-      if (product.quantityInStock <= 0) {
-        product.quantityInStock = 0;
-      }
-
-      await product.save();
-    }
-
-    invoice.status = "Paid";
-    invoice.paidAt = new Date();
-    await invoice.save();
-
-    const order = await MarketplaceOrder.findOne({
-      orderNumber: invoice.orderNumber,
-    });
-
-    if (order) {
-      order.status = "Paid";
-      order.statusHistory.push({
-        status: "Paid",
-        note: `Marketplace invoice ${invoice.invoiceNumber} marked as paid and inventory updated`,
-        updatedBy: req.user?.fullName || req.user?.name || req.user?.email || "System User",
-        updatedAt: new Date(),
-      });
-
-      await order.save();
-    }
-
-    res.json({
-      success: true,
-      message: "Marketplace invoice marked as paid and inventory updated",
-      data: invoice,
-    });
-  } catch (error) {
-    console.error("Mark marketplace invoice paid error:", error);
-    res.status(500).json({
-      success: false,
-      message: "Could not mark marketplace invoice as paid",
-    });
-  }
-};
+const markMarketplaceInvoicePaid = (req,res) => res.status(409).json({
+  success:false,message:"Use POS to collect the invoice and post payment."
+});
 
 const updateMarketplaceInvoiceCharges = async (req, res) => {
   try {
@@ -244,7 +159,7 @@ const updateMarketplaceInvoiceCharges = async (req, res) => {
       });
     }
 
-    if (invoice.status === "Paid") {
+    if (invoice.status !== "Unpaid" || invoice.amountPaid || invoice.posDiscountAppliedAt) {
       return res.status(400).json({
         success: false,
         message: "Cannot adjust charges after invoice is paid",
@@ -260,6 +175,9 @@ const updateMarketplaceInvoiceCharges = async (req, res) => {
         Number(invoice.discount || 0)
     );
 
+    if (!(invoice.finalTotal > 0) || invoice.discount < 0 || invoice.deliveryFee < 0)
+      return res.status(400).json({success:false,message:"Check invoice charges."});
+    invoice.balanceDue=invoice.finalTotal;
     await invoice.save();
 
     res.json({

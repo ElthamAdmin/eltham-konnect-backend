@@ -162,7 +162,7 @@ const reverseJournalEntry = async (req, res) => {
     }));
 
     const reversalEntry = await postJournalEntry({
-      entryDate: new Date().toISOString().slice(0, 10),
+      entryDate: new Date().toLocaleDateString("sv-SE", { timeZone: "America/Jamaica" }),
       memo: `Reversal of ${originalEntry.entryNumber}`,
       reference: originalEntry.reference,
       sourceModule: "Journal Reversal",

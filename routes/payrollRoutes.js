@@ -28,6 +28,30 @@ const {
 
 const router = express.Router();
 
+router.get("/rule-coverage", protect, requireAdmin, async (req,res) => {
+  try {
+    const year = Number(new Intl.DateTimeFormat("en-US", {year:"numeric",timeZone:"America/Jamaica"}).format(new Date()));
+    const rows = await require("../models/PayrollStatutoryRule").find({
+      countryCode:"JM",status:"Active",
+      effectiveFrom:{$lt:new Date(Date.UTC(year+2,0,1))},
+      $or:[{effectiveTo:null},{effectiveTo:{$gte:new Date(Date.UTC(year,0,1))}}]
+    }).select("effectiveFrom effectiveTo -_id").lean();
+    const years = [year,year+1].map(y=>{
+      let gaps=0, overlaps=0, firstGap="", firstOverlap="";
+      for(let t=Date.UTC(y,0,1,12);t<Date.UTC(y+1,0,1);t+=86400000){
+        const count=rows.filter(r=>r.effectiveFrom<=t && (r.effectiveTo==null || r.effectiveTo>=t)).length;
+        const date=new Date(t).toISOString().slice(0,10);
+        if(count===0){gaps++;firstGap ||= date;}
+        if(count>1){overlaps++;firstOverlap ||= date;}
+      }
+      return {year:y,gaps,overlaps,firstGap,firstOverlap};
+    });
+    res.set("Cache-Control","no-store").json({years});
+  } catch {
+    res.status(503).json({message:"Payroll coverage unavailable."});
+  }
+});
+
 const {
   verifyLink,
 } = require("../services/payrollEmployerLinkService");

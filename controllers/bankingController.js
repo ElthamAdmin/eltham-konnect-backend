@@ -12,7 +12,7 @@ const roundMoney = (value) =>
 const getUserName = (user) =>
   user?.fullName || user?.name || user?.email || "System User";
 
-const todayYMD = () => new Date().toISOString().slice(0, 10);
+const todayYMD = () => new Date().toLocaleDateString("sv-SE", { timeZone: "America/Jamaica" });
 
 const generateReconciliationNumber = () =>
   `REC-${Date.now()}-${Math.floor(Math.random() * 10000)}`;

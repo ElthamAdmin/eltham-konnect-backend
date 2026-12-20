@@ -711,7 +711,7 @@ let selectedFinancialAccount = null;
 
     try {
   await postJournalEntry({
-    entryDate: new Date().toISOString().slice(0, 10),
+    entryDate: new Date().toLocaleDateString("sv-SE", { timeZone: "America/Jamaica" }),
     memo: `Payroll payment for ${finalEmployeeName}`,
     reference: `Payroll ${payPeriod}`,
     sourceModule: "Payroll",
