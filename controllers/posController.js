@@ -961,6 +961,92 @@ if (handoverTrackingNumbers.length) {
   }
 };
 
+// EKOS shipping discount v2. Only posted package revenue can fund a discount.
+async function applyPackageDiscount(req, invoiceNumber, discountAmount, reason) {
+  const Journal = require("../models/JournalEntry");
+  const cents = n => {
+    const v = Number(n ?? 0) * 100;
+    if (!Number.isSafeInteger(Math.round(v)) || Math.abs(v - Math.round(v)) > 0.00001)
+      throw Error("Use a valid amount with at most two decimal places.");
+    return Math.round(v);
+  };
+  const target = cents(req.body.discountAmount);
+  if (target <= 0 || target !== cents(discountAmount)) throw Error("Invalid discount.");
+  return mongoose.connection.transaction(async session => {
+    const invoice = await Invoice.findOne({invoiceNumber}).session(session);
+    if (!invoice || invoice.invoiceSource !== "Packages" || invoice.status !== "Unpaid" ||
+        cents(invoice.amountPaid) || cents(invoice.writeOffAmount) || cents(invoice.customerPurchaseRecoveryAmount) ||
+        !invoice.journalEntryNumber)
+      throw Error("A posted, unpaid package invoice without purchase recovery or write-offs is required.");
+    const current = cents(invoice.finalTotal);
+    if (cents(assertCollectibleBalance(invoice)) !== current) throw Error("Review the invoice balance.");
+    const previous = cents(invoice.posDiscountAmount);
+    const base = current + previous;
+    if (target >= base || previous < 0) throw Error("Discount must leave a positive balance.");
+    if (req.body.expectedTotal != null && (cents(req.body.expectedTotal) !== current ||
+        cents(req.body.expectedDiscount) !== previous)) throw Error("Invoice changed. Reload before discounting.");
+    const delta = target - previous;
+    if (!delta) throw Error("This discount is already applied.");
+    const original = await Journal.findOne({entryNumber:invoice.journalEntryNumber}).session(session);
+    const changes = await Journal.find({reference:invoiceNumber,
+      sourceModule:{$in:["Invoice Points","Invoice Charges","POS Discount"]}}).session(session);
+    if (!original || original.reference !== invoiceNumber ||
+        (invoice.entityCode && invoice.entityCode !== original.entityCode) ||
+        [original,...changes].some(j=>j.status!=="Posted" || j.reversedAt || j.reversalEntryNumber ||
+          (j.entityCode||"") !== (original.entityCode||"")))
+      throw Error("Check the original sale, entity and adjustments first.");
+    const ar = SYSTEM_ACCOUNTS.ACCOUNTS_RECEIVABLE;
+    const codes = [SYSTEM_ACCOUNTS.SHIPPING_REVENUE,SYSTEM_ACCOUNTS.DELIVERY_REVENUE];
+    const available = new Map(codes.map(k=>[k,0]));
+    const applied = new Map(codes.map(k=>[k,0]));
+    let outstanding = 0;
+    for (const journal of [original,...changes]) {
+      const isDiscount = journal.sourceModule==="Invoice Charges" && String(journal.memo).startsWith("POS discount | ");
+      for (const line of journal.lines) {
+        const value = cents(line.credit)-cents(line.debit);
+        const code = line.accountCode;
+        if (code===ar) outstanding-=value;
+        if (available.has(code)) {
+          available.set(code,available.get(code)+value);
+          if (isDiscount) applied.set(code,applied.get(code)-value);
+        }
+      }
+    }
+    if (outstanding!==current || [...applied.values()].reduce((a,b)=>a+b,0)!==previous)
+      throw Error("Invoice differs from the ledger. Review historic discounts before replacing one.");
+    const lines = [];
+    let left = Math.abs(delta);
+    const description = "POS discount on "+invoiceNumber+" / "+reason;
+    for (const code of delta>0 ? codes : [...codes].reverse()) {
+      const take = Math.min(left,Math.max(0,(delta>0 ? available : applied).get(code)));
+      if (!take) continue;
+      lines.push({accountCode:code,debit:delta>0?take/100:0,credit:delta<0?take/100:0,description});
+      left-=take;
+    }
+    if (left) throw Error("Discount exceeds eligible shipping and delivery revenue.");
+    lines.push({accountCode:ar,debit:delta<0?-delta/100:0,credit:delta>0?delta/100:0,description});
+    const at = new Date();
+    const journal = await postJournalEntry({session,entryDate:new Date(at.getTime()-18000000).toISOString().slice(0,10),
+      reference:invoiceNumber,sourceModule:"Invoice Charges",
+      memo:"POS discount | "+invoiceNumber+" | JMD "+previous/100+" to "+target/100,
+      entityId:original.entityId||null,entityCode:original.entityCode||"",entitySnapshot:original.entitySnapshot||null,
+      createdBy:getUserName(req),lines});
+    if (!journal?.entryNumber) throw Error("No discount journal returned.");
+    const discountedTotal=(base-target)/100;
+    Object.assign(invoice,{prePosDiscountTotal:base/100,posDiscountAmount:discountAmount,posDiscountReason:reason,
+      posDiscountApprovedBy:getUserName(req),posDiscountApprovedByUserId:String(getUserId(req)),
+      posDiscountAppliedAt:at,finalTotal:discountedTotal,balanceDue:discountedTotal});
+    await invoice.save({session});
+    if(req.body.kind==="Discount"&&reason.startsWith("[Manager override] "))await POSActionLog.create([{actionType:"Manager Override",invoiceNumber,invoiceType:"Shipping",
+      reason:reason+" / "+journal.entryNumber,amount:discountAmount,branch:getUserBranch(req),cashierUserId:getUserId(req),cashierName:getUserName(req),approvedByUserId:getUserId(req),approvedByName:getUserName(req)}],{session});
+    await POSActionLog.create([{actionType:"Discount Authorization",invoiceNumber,invoiceType:"Shipping",
+      reason:reason+" / "+journal.entryNumber,amount:discountAmount,branch:getUserBranch(req),
+      cashierUserId:getUserId(req),cashierName:getUserName(req),approvedByUserId:getUserId(req),
+      approvedByName:getUserName(req)}],{session});
+    return {invoiceType:"Shipping",invoice,preDiscountTotal:base/100,discountAmount,discountedTotal,journalEntryNumber:journal.entryNumber};
+  });
+}
+
 const applyPOSDiscount = async (
   req,
   res
@@ -1021,6 +1107,11 @@ const applyPOSDiscount = async (
         message:
           "A discount reason is required.",
       });
+    }
+
+    if (invoiceType === "Shipping") {
+      const data = await applyPackageDiscount(req,invoiceNumber,discountAmount,reason);
+      return res.json({success:true,message:"Discount posted. Journal "+data.journalEntryNumber,data});
     }
 
     const Model =
@@ -1417,7 +1508,167 @@ const getReceiptData = async (req, res) => {
   }
 };
 
+// Loaded by posController after the existing requires.
+const managerMoney = value => {
+  const v=Number(value??0)*100;
+  if(!Number.isSafeInteger(Math.round(v))||Math.abs(v-Math.round(v))>0.00001)throw Error("Invalid JMD amount.");
+  return Math.round(v);
+};
+const checkPOS=(ok,message)=>{if(!ok)throw Error(message);};
+async function postManagerAction(req,res){
+  try {
+    const b=req.body||{}, kind=b.kind, C=managerMoney, check=checkPOS;
+    const number=String(b.invoiceNumber||"").trim(), reason=String(b.reason||"").trim();
+    const branch=getUserBranch(req), name=getUserName(req), uid=String(getUserId(req));
+    check(req.user?.role==="Admin"||req.user?.permissions?.includes("pos_manager_override"),"Manager permission required.");
+    check(uid&&branch&&number&&reason.length>=5&&reason.length<=240,"Select an invoice and provide a reason of 5 to 240 characters.");
+    check(["Discount","Price","Void invoice","Void payment","Refund"].includes(kind),"Unknown manager action.");
+    check(b.expectedTotal!=null&&b.expectedPaid!=null&&b.expectedDiscount!=null,"Refresh the invoice.");
+    const amt=C(b.amount);
+    if(kind==="Discount"){
+      check(amt>0&&C(b.expectedPaid)===0,"Enter the new discount amount.");
+      const result=await applyPackageDiscount({...req,body:{...b,discountAmount:amt/100}},number,amt/100,"[Manager override] "+reason);
+      return res.json({success:true,data:result,message:"Discount authorized and applied."});
+    }
+    const Journal=require("../models/JournalEntry");
+    const output=await mongoose.connection.transaction(async session=>{
+      const inv=await Invoice.findOne({invoiceNumber:number}).session(session);
+      check(inv?.invoiceSource==="Packages"&&inv.journalEntryNumber&&!inv.customerPurchases?.length&&!C(inv.customerPurchaseRecoveryAmount)&&!C(inv.writeOffAmount),"Only posted package invoices without purchase allocations or write-offs are eligible.");
+      const paid=C(inv.amountPaid),total=C(inv.finalTotal),due=C(inv.balanceDue);
+      check(total>0&&paid>=0&&due>=0&&paid+due===total&&total===C(b.expectedTotal)&&paid===C(b.expectedPaid)&&C(b.expectedDiscount)===C(inv.posDiscountAmount),"Invoice changed or inconsistent. Reload before continuing.");
+      const tracks=inv.packages.map(p=>p.trackingNumber);
+      check(tracks.length&&tracks.every(Boolean)&&new Set(tracks).size===tracks.length,"Check package tracking numbers.");
+      const query={customerEkonId:inv.customerEkonId,trackingNumber:{$in:tracks}};
+      const packages=await Package.find(query).session(session);
+      check(packages.length===tracks.length&&new Set(packages.map(p=>p.trackingNumber)).size===tracks.length,"Package records differ from invoice.");
+      if(kind!=="Refund")check(packages.every(p=>p.status==="Ready for Pickup"),"Only undelivered packages ready for pickup can be voided or repriced.");
+      const orig=await Journal.findOne({entryNumber:inv.journalEntryNumber}).session(session);
+      const entries=await Journal.find({reference:number,sourceModule:{$in:["Invoice Charges","Invoice Points","POS Discount"]}}).session(session);
+      const valid=j=>j?.status==="Posted"&&!j.reversedAt&&!j.reversalEntryNumber;
+      check(orig&&orig.reference===number&&orig.sourceModule==="Invoices"&&(!inv.entityCode||inv.entityCode===orig.entityCode)&&[orig,...entries].every(j=>valid(j)&&(j.entityCode||"")===(orig.entityCode||"")),"Review the original sale and adjustments.");
+      const ar=SYSTEM_ACCOUNTS.ACCOUNTS_RECEIVABLE,ship=SYSTEM_ACCOUNTS.SHIPPING_REVENUE;
+      const sums=new Map();
+      for(const j of [orig,...entries])for(const l of j.lines)sums.set(l.accountCode,(sums.get(l.accountCode)||0)+C(l.debit)-C(l.credit));
+      check(sums.get(ar)===total&&sums.get(ship)===-total&&[...sums].every(([k,v])=>!v||k===ar||k===ship),"This invoice has a mixed posting layout. Review it in Finance.");
+      const date=getDateString(), ids=[];
+      async function post(debit,credit,value,memo,source="Invoice Charges",reference=number,entity=orig){
+        check(value>0&&debit!==credit,"Invalid adjustment.");
+        const j=await postJournalEntry({session,entryDate:date,reference,sourceModule:source,
+          entityCode:entity.entityCode||"",entityId:entity.entityId||null,entitySnapshot:entity.entitySnapshot||null,
+          memo:memo+" | "+number+" | "+reason,createdBy:name,lines:[
+            {accountCode:debit,debit:value/100,credit:0,description:memo},
+            {accountCode:credit,debit:0,credit:value/100,description:memo}
+          ]});
+        check(j?.entryNumber,"Posting was not confirmed.");ids.push(j.entryNumber);return j.entryNumber;
+      }
+      const updatePackages=async invoiceStatus=>{
+        const r=await Package.updateMany({...query,status:"Ready for Pickup"},{$set:{invoiceStatus}},{session});
+        check(r.matchedCount===tracks.length,"Pickup status changed.");
+      };
+      let logged=amt,reference="",detail="",refund=kind==="Refund";
+      if(kind==="Price"||kind==="Void invoice"){
+        check(inv.status==="Unpaid"&&!paid&&(inv.paymentHistory||[]).reduce((sum,h)=>sum+C(h.amount),0)===0,"A clean unpaid invoice is required.");
+        if(kind==="Price"){
+          const line=inv.packages.find(x=>x.trackingNumber===b.trackingNumber);
+          check(line&&amt>0&&C(line.rate)===C(b.previousRate)&&C(inv.subtotal)===inv.packages.reduce((v,p)=>v+C(p.rate),0),"Reload and choose a valid package price.");
+          const change=amt-C(line.rate);
+          check(change&&total+change>0,"Price must change and leave a positive invoice total.");
+          detail=line.trackingNumber+" JMD "+line.rate+" to "+amt/100;
+          await post(change>0?ar:ship,change>0?ship:ar,Math.abs(change),"Manager price "+detail);
+          line.rate=amt/100;inv.subtotal=(C(inv.subtotal)+change)/100;
+          inv.finalTotal=inv.balanceDue=(total+change)/100;
+          if(inv.posDiscountAmount)inv.prePosDiscountTotal=(total+change+C(inv.posDiscountAmount))/100;
+        }else{
+          if(inv.pointsRedeemed){
+            const Customer=require("../models/Customer"),History=require("../models/PointsHistory");
+            const customer=await Customer.findOne({ekonId:inv.customerEkonId}).session(session);
+            const events=await History.find({customerEkonId:inv.customerEkonId,reference:number}).session(session);
+            const restore=inv.pointsRedeemed;
+            check(customer&&Number.isSafeInteger(restore)&&restore>0&&events.length&&events.every(e=>e.points<0&&e.action==="Redeemed on "+number)&&
+              events.reduce((a,e)=>a-e.points,0)===restore,"Check the customer's original redemption records before cancellation.");
+            check(Number.isSafeInteger(customer.pointsBalance)&&customer.pointsBalance>=0&&customer.pointsBalance+restore<=1500,"Full restoration exceeds 1,500 points or balance is invalid. No cancellation posted.");
+            customer.pointsBalance+=restore;
+            customer.lastActivityDate=date;
+            await customer.save({session});
+            await History.create([{customerEkonId:inv.customerEkonId,customerName:inv.customerName,action:"Restored after invoice void",points:restore,reference:number,note:name+" / "+reason,date}],{session});
+            detail="Restored "+restore+" points";
+          }
+          await post(ship,ar,total,"Void unpaid invoice");
+          inv.status="Cancelled";inv.balanceDue=0;inv.paymentLink="";logged=total;
+          await updatePackages("Pending");
+        }
+      }else{
+        const id=String(b.transactionNumber||"").trim();
+        const t=await POSTransaction.findOne({transactionNumber:id,invoiceNumber:number,invoiceType:"Shipping",branch}).session(session);
+        check(t&&C(t.amountPaid)>0&&t.journalEntryNumber&&t.accountTransactionNumber,"Choose an original payment from this branch.");
+        const finance=await AccountTransaction.findOne({transactionNumber:t.accountTransactionNumber}).session(session);
+        const account=await FinancialAccount.findOne({accountNumber:t.paidIntoAccountNumber,status:"Active"}).session(session);
+        const payment=await Journal.findOne({entryNumber:t.journalEntryNumber}).session(session);
+        const code=account?.linkedChartAccountCode;
+        check(finance?.invoiceNumber===number&&finance?.branch===branch,"Original invoice and payment branch do not match.");
+        check(account?.currency==="JMD"&&["Bank","Cash"].includes(account.accountType)&&code&&!["1000","1020"].includes(code)&&
+          finance?.transactionType==="Invoice Payment"&&finance.accountNumber===account.accountNumber&&finance.journalEntryNumber===t.journalEntryNumber&&
+          C(finance.amount)===C(t.amountPaid)&&valid(payment)&&payment.sourceModule==="POS"&&payment.reference==="Shipping invoice "+number&&
+          (orig.entityCode||"")===(payment.entityCode||"")&&payment.lines.length===2&&payment.lines.some(l=>l.accountCode===code&&C(l.debit)===C(t.amountPaid))&&
+          payment.lines.some(l=>l.accountCode===ar&&C(l.credit)===C(t.amountPaid)),"Unable to verify original payment, account and journal.");
+        const history=inv.paymentHistory.filter(h=>h.journalEntryNumber===t.journalEntryNumber);
+        check(history.length===1&&C(history[0].amount)===C(t.amountPaid)&&inv.paymentHistory.reduce((v,h)=>v+C(h.amount),0)===paid,"Payment history does not reconcile.");
+        const previous=await AccountTransaction.find({reference:id,transactionType:"Adjustment"}).session(session);
+        check(!previous.some(r=>r.notes?.startsWith("Void payment")),"Payment already voided.");
+        const left=C(t.amountPaid)-previous.reduce((v,r)=>v+C(r.amount),0);
+        const value=refund?amt:C(t.amountPaid);
+        check(value>0&&value<=left&&value<=paid,"Value exceeds remaining refundable payment.");
+        const cash=t.paymentMethod==="Cash";
+        const drawer=await POSCashDrawer.findOne(refund?{branch,status:"Open",openedByUserId:uid}:{branch,status:"Open",drawerNumber:t.drawerNumber}).session(session);
+        check(drawer,"Open the manager drawer for refunds. Payment voids require the original drawer to still be open.");
+        if(refund){
+          check(inv.status==="Paid"&&due===0,"Refunds require a fully paid invoice.");
+          check(b.payoutConfirmed===true,"Confirm the customer payout.");
+          const proof=String(b.payoutReference||"").trim();
+          check(/^[a-zA-Z0-9._-]{4,80}$/.test(proof),"Enter a unique refund reference, 4 to 80 letters, digits, periods, underscores or hyphens.");
+          check((cash&&account.accountType==="Cash")||(!cash&&account.accountType==="Bank"),"Refund method and receiving account do not agree.");
+          check(!cash||C(drawer.expectedCash)>=value,"Insufficient cash in the manager drawer.");
+          detail="Refund "+proof;
+          reference="POS-REF-"+proof.toUpperCase();
+          check(!await POSTransaction.exists({transactionNumber:reference}).session(session),"Payout reference already posted.");
+          check(!C(inv.customsDuty)&&!C(inv.gct)&&!C(inv.processingFee)&&!C(inv.otherAdjustment),"Review taxes or mixed charges before refunding.");
+          await post(ship,ar,value,"POS refund "+id+" "+proof);
+          inv.finalTotal=(total-value)/100;
+          inv.status=total===value?"Refunded":"Paid";
+        }else{
+          check(["Partially Paid","Paid"].includes(inv.status)&&!previous.length&&!history[0].packageAllocations?.length&&!finance.cleared&&!finance.reconciled&&!finance.lockedByReconciliation,"This payment has allocations, refunds or reconciliation. Use Finance review.");
+          check(b.mistakeConfirmed===true,"Confirm no funds are retained.");
+          reference="POS-VOID-"+id;
+          inv.balanceDue=(due+value)/100;
+          inv.status=paid===value?"Unpaid":"Partially Paid";
+          inv.paidAt=null;inv.paidDate="";inv.paymentLink="";
+          await updatePackages("Issued");
+        }
+        const journal=await post(ar,code,value,kind+" "+id+" "+detail,"POS Manager",id,payment);
+        inv.amountPaid=(paid-value)/100;
+        inv.paymentHistory.push({paymentDate:new Date(),amount:-value/100,paymentMethod:t.paymentMethod,receivingAccountNumber:account.accountNumber,receivingAccountName:account.accountName,journalEntryNumber:journal,receivedBy:name});
+        const notes=kind+" | "+id+" | "+detail+" | "+reason;
+        const common={branch,cashierUserId:uid,cashierName:name,paymentMethod:t.paymentMethod,journalEntryNumber:journal,notes};
+        const trn="TRN-"+reference;
+        await AccountTransaction.create([{...common,invoiceNumber:number,transactionNumber:trn,transactionType:"Adjustment",transactionDirection:"Withdrawal",
+          accountNumber:account.accountNumber,accountName:account.accountName,linkedChartAccountCode:code,reference:id,ledgerReference:journal,amount:value/100}],{session});
+        await POSTransaction.create([{...common,transactionNumber:reference,accountTransactionNumber:trn,invoiceType:"Shipping",
+          invoiceNumber:number,customerName:inv.customerName,customerEkonId:inv.customerEkonId,amountPaid:-value/100,
+          paidIntoAccountNumber:account.accountNumber,paidIntoAccountName:account.accountName,drawerNumber:drawer.drawerNumber}],{session});
+        await updateDrawerTotals({drawer,paymentMethod:t.paymentMethod,amount:-value/100,session});
+        logged=value;
+      }
+      await inv.save({session});
+      await POSActionLog.create([{actionType:kind==="Price"?"Manager Override":refund?"Refund":"Void",invoiceNumber:number,invoiceType:"Shipping",
+        reason:[kind,detail,reference,reason,...ids].filter(Boolean).join(" / "),amount:logged/100,branch,cashierUserId:uid,cashierName:name,approvedByUserId:uid,approvedByName:name}],{session});
+      return {invoice:inv,journals:ids,transactionNumber:reference};
+    });
+    return res.json({success:true,message:kind+" posted.",data:output});
+  }catch(e){return res.status(409).json({success:false,message:e.code===11000?"Duplicate reference. Check receipts before retrying.":e.message});}
+}
+
 module.exports = {
+  postManagerAction,
   getOpenDrawer,
   openDrawer,
   recordDrawerSale,

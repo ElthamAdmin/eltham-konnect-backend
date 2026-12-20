@@ -150,6 +150,7 @@ const updateCustomer = async (req, res) => {
     customer.phone = req.body.phone ?? customer.phone;
     customer.branch = req.body.branch ?? customer.branch;
     customer.address = req.body.address ?? customer.address;
+    const previousPoints=Number(customer.pointsBalance??0);
     customer.pointsBalance = req.body.pointsBalance ?? customer.pointsBalance;
     customer.signUpDate = req.body.signUpDate ?? customer.signUpDate;
     customer.lastActivityDate =
@@ -172,7 +173,7 @@ const updateCustomer = async (req, res) => {
       }
     }
 
-    await customer.save();
+    await require("../services/savePointsChange")(customer,previousPoints,"Customer record adjustment",req);
 
     if (req.user) {
       await writeAuditLog({
@@ -299,15 +300,7 @@ const expireInactivePoints = async (req, res) => {
         const expiredPoints = customer.pointsBalance;
 
         customer.pointsBalance = 0;
-        await customer.save();
-
-        await PointsHistory.create({
-          customerEkonId: customer.ekonId,
-          customerName: customer.name,
-          action: "Points expired after 4 months inactivity",
-          points: -expiredPoints,
-          date: new Date().toISOString().split("T")[0],
-        });
+        await require("../services/savePointsChange")(customer,expiredPoints,"Points expired after 4 months inactivity",req);
 
         expiredCustomers += 1;
       }

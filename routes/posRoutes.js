@@ -49,4 +49,7 @@ router.post("/shift-handover", protect, requirePermission("pos_shift_reports"), 
 router.post("/action-log", protect, requirePermission("pos_manager_override"), createPOSActionLog);
 router.get("/receipt/:transactionNumber", protect, requirePermission("pos_receipts"), getReceiptData);
 
+router.get("/rewards-review", protect, require("../middleware/authMiddleware").requireAdmin, require("../services/rewardsReview"));
+
+router.post("/manager-action", protect, requirePermission("pos"), requirePermission("pos_manager_override"), require("../controllers/posController").postManagerAction);
 module.exports = router;

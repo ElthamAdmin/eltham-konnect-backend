@@ -15,7 +15,8 @@ router.get("/", getCustomers);
 router.post("/", createCustomer);
 router.put("/:ekonId", updateCustomer);
 router.put("/:ekonId/reset-password", resetCustomerPassword);
-router.get("/points-history", getPointsHistory);
+const pointsAccess = require("../middleware/authMiddleware");
+router.get("/points-history", pointsAccess.protect, pointsAccess.requirePermission("pointsHistory"), getPointsHistory);
 router.post("/expire-inactive-points", expireInactivePoints);
 router.delete("/:ekonId", deleteCustomer);
 

@@ -36,6 +36,8 @@ const importCustomers = async (req, res) => {
         continue;
       }
 
+      const hasPoints=String(row["EK Points Available"]??"").trim()!=="";
+      if(hasPoints&&(!Number.isSafeInteger(importedPoints)||importedPoints<0)){ skipped++; continue; }
       const safePoints = Math.min(importedPoints, 1500);
 
       const existingCustomer = await Customer.findOne({
@@ -51,14 +53,15 @@ const importCustomers = async (req, res) => {
         existingCustomer.phone = phone;
         existingCustomer.branch = branch;
         existingCustomer.address = address;
-        existingCustomer.pointsBalance = safePoints;
+        const previousPoints=Number(existingCustomer.pointsBalance??0);
+        if(hasPoints)existingCustomer.pointsBalance = safePoints;
         existingCustomer.signUpDate = signUpDate;
         existingCustomer.status = "Active";
 
-        await existingCustomer.save();
+        await require("../services/savePointsChange")(existingCustomer,previousPoints,"Import adjustment",req);
         updated++;
       } else {
-        await Customer.create({
+        const importedCustomer=new Customer({
           ekonId:
             ekonId ||
             `EKON${Date.now()}${Math.floor(Math.random() * 1000)}`,
@@ -73,6 +76,7 @@ const importCustomers = async (req, res) => {
           status: "Active",
         });
 
+        await require("../services/savePointsChange")(importedCustomer,0,"Imported opening balance",req);
         imported++;
       }
     }
