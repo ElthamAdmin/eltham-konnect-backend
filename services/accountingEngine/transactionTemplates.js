@@ -795,6 +795,107 @@ const buildBadDebtWriteOffLines = ({
   ];
 };
 
+const buildBankingReversalLines = ({
+  transaction,
+  journal,
+  ledgerRows,
+  financialAccount,
+}) => {
+  const fail = () => {
+    const error = new Error(
+      "Banking records do not match or cannot be reversed."
+    );
+    error.statusCode = 409;
+    throw error;
+  };
+
+  const t = transaction;
+
+  const drawing = [
+    "Withdrawal",
+    "Owner Drawing",
+  ].includes(t.transactionType);
+
+  if (
+    !drawing &&
+    !["Deposit", "Owner Deposit"].includes(t.transactionType)
+  ) fail();
+
+  const code = financialAccount.linkedChartAccountCode;
+
+  if (
+    !code ||
+    ["1000", "1020"].includes(code) ||
+    t.accountNumber !== financialAccount.accountNumber ||
+    t.linkedChartAccountCode !== code ||
+    financialAccount.currency !== "JMD" ||
+    t.transactionCurrency !== "JMD" ||
+    !Number.isFinite(t.amount) ||
+    t.amount <= 0 ||
+    roundMoney(t.amount) !== t.amount ||
+    t.isReversal ||
+    t.isReversed ||
+    t.reversalTransactionNumber ||
+    t.cleared ||
+    t.reconciled ||
+    t.lockedByReconciliation ||
+    t.reconciliationNumber ||
+    !t.journalEntryNumber ||
+    t.journalEntryNumber !== journal.entryNumber ||
+    (t.ledgerReference &&
+      t.ledgerReference !== journal.entryNumber) ||
+    journal.sourceModule !== "Banking" ||
+    journal.status !== "Posted" ||
+    journal.locked ||
+    journal.reversalEntryNumber ||
+    journal.entryKind ||
+    journal.totalDebit !== t.amount ||
+    journal.totalCredit !== t.amount ||
+    journal.lines.length !== 2 ||
+    ledgerRows.length !== 2
+  ) fail();
+
+  const build = drawing
+    ? buildOwnerDrawingLines
+    : buildOwnerDepositLines;
+
+  const expected = build({
+    financialAccount,
+    amount: t.amount,
+  });
+
+  if (
+    expected[0].accountCode === expected[1].accountCode
+  ) fail();
+
+  return expected.map(({ accountCode, debit, credit }) => {
+    const matches = (row) =>
+      row.accountCode === accountCode &&
+      row.debit === debit &&
+      row.credit === credit;
+
+    const original = ledgerRows.find(matches);
+
+    if (
+      !journal.lines.some(matches) ||
+      !original?.ledgerNumber ||
+      original.entryNumber !== journal.entryNumber ||
+      original.entryDate !== journal.entryDate ||
+      original.sourceModule !== "Banking" ||
+      original.isReversal ||
+      original.locked
+    ) fail();
+
+    return {
+      accountCode,
+      debit: credit,
+      credit: debit,
+      description: `Reversal of ${journal.entryNumber}`,
+      reversedLedgerNumber: original.ledgerNumber,
+    };
+  });
+};
+
 
 module.exports = {
   requirePositiveAmount,
@@ -805,6 +906,7 @@ module.exports = {
   buildVendorPaymentLines,
   buildOwnerDepositLines,
   buildOwnerDrawingLines,
+  buildBankingReversalLines,
   buildTransferLines,
   buildExpensePaymentLines,
   buildEmployeeAdvanceFundingLines,

@@ -30,7 +30,7 @@ const accountTransactionSchema = new mongoose.Schema(
 
     paymentRequestChannel: {
       type: String,
-            enum: ["", "POS", "Invoices", "Shopping Assistance"],
+            enum: ["", "POS", "Invoices", "Shopping Assistance", "Banking",],
       default: "",
       immutable: true,
     },
@@ -118,6 +118,7 @@ const accountTransactionSchema = new mongoose.Schema(
         "Customer Purchase Repayment",
         "Customer Purchase Refund",
         "Customer Purchase Reversal",
+        "Banking Reversal",
       ],
       required: true,
       index: true,
@@ -161,9 +162,80 @@ const accountTransactionSchema = new mongoose.Schema(
       default: "",
     },
 
-    transactionDate: {
+        transactionDate: {
       type: Date,
       default: Date.now,
+      index: true,
+    },
+
+    // Banking transaction reversal tracking
+    isReversed: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+
+    isReversal: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+
+    reversalOfTransactionNumber: {
+      type: String,
+      default: undefined,
+      trim: true,
+      immutable: true,
+    },
+
+    reversalTransactionNumber: {
+      type: String,
+      default: "",
+      trim: true,
+    },
+
+    reversalJournalEntryNumber: {
+      type: String,
+      default: "",
+      trim: true,
+    },
+
+    reversalReason: {
+      type: String,
+      default: "",
+      trim: true,
+      maxlength: 1000,
+    },
+
+    reversedBy: {
+      type: String,
+      default: "",
+    },
+
+    reversedByUserId: {
+      type: String,
+      default: "",
+    },
+
+    reversedAt: {
+      type: Date,
+      default: null,
+    },
+
+    reversalDate: {
+      type: String,
+      default: "",
+    },
+
+    entityId: {
+      type: mongoose.Schema.Types.ObjectId,
+      default: null,
+    },
+
+    entityCode: {
+      type: String,
+      default: "",
+      trim: true,
       index: true,
     },
 
@@ -308,6 +380,20 @@ accountTransactionSchema.index(
     unique: true,
     partialFilterExpression: {
       paymentRequestId: { $type: "string" },
+    },
+  }
+);
+
+// Allow only one reversal per original transaction.
+accountTransactionSchema.index(
+  { reversalOfTransactionNumber: 1 },
+  {
+    name: "unique_banking_transaction_reversal",
+    unique: true,
+    partialFilterExpression: {
+      reversalOfTransactionNumber: {
+        $type: "string",
+      },
     },
   }
 );

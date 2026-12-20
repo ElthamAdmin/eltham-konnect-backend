@@ -37,7 +37,7 @@ const journalEntrySchema = new mongoose.Schema(
 
         entryKind: {
       type: String,
-      enum: ["", "Manual", "Opening Balance", "Manual Reversal"],
+      enum: ["", "Manual", "Opening Balance", "Manual Reversal", "Banking Reversal"],
       default: "",
     },
 
@@ -250,6 +250,21 @@ journalEntrySchema.index(
     unique: true,
     partialFilterExpression: {
       adjustmentBatchNumber: { $type: "string" },
+    },
+  }
+);
+
+// Prevent multiple banking reversals against
+// the same original journal entry.
+journalEntrySchema.index(
+  { sourceDocumentNumber: 1 },
+  {
+    name: "unique_banking_reversal_journal",
+    unique: true,
+    partialFilterExpression: {
+      entryKind: "Banking Reversal",
+      sourceDocumentType: "JournalEntry",
+      sourceDocumentNumber: { $type: "string" },
     },
   }
 );

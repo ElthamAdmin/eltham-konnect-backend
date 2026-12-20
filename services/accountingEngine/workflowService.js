@@ -236,9 +236,26 @@ const postOwnerDeposit = async ({
   notes,
   transactionDate,
   user,
+  session = null,
 }) => {
+  const entryDate = normalizePostingDate(transactionDate);
+
+  const { operatingEntity } = require(
+    "../operatingEntityService"
+  );
+
+  const entity = await operatingEntity(
+    entryDate,
+    session
+  );
+
   return postJournalEntry({
-    entryDate: normalizePostingDate(transactionDate),
+    session,
+    entryDate,
+    entityId: entity.entityId,
+    entityCode: entity.entityCode,
+    entitySnapshot: entity.entitySnapshot,
+    reportingPeriodKey: entryDate.slice(0, 7),
     memo: `Owner deposit into ${financialAccount.accountName}`,
     reference: reference || "Owner Deposit",
     sourceModule: "Banking",
@@ -258,9 +275,26 @@ const postOwnerDrawing = async ({
   notes,
   transactionDate,
   user,
+  session = null,
 }) => {
+  const entryDate = normalizePostingDate(transactionDate);
+
+  const { operatingEntity } = require(
+    "../operatingEntityService"
+  );
+
+  const entity = await operatingEntity(
+    entryDate,
+    session
+  );
+
   return postJournalEntry({
-    entryDate: normalizePostingDate(transactionDate),
+    session,
+    entryDate,
+    entityId: entity.entityId,
+    entityCode: entity.entityCode,
+    entitySnapshot: entity.entitySnapshot,
+    reportingPeriodKey: entryDate.slice(0, 7),
     memo: `Owner drawing from ${financialAccount.accountName}`,
     reference: reference || "Owner Drawing",
     sourceModule: "Banking",
@@ -281,9 +315,26 @@ const transferFunds = async ({
   notes,
   transactionDate,
   user,
+  session = null,
 }) => {
+  const entryDate = normalizePostingDate(transactionDate);
+
+  const { operatingEntity } = require(
+    "../operatingEntityService"
+  );
+
+  const entity = await operatingEntity(
+    entryDate,
+    session
+  );
+
   return postJournalEntry({
-    entryDate: normalizePostingDate(transactionDate),
+    session,
+    entryDate,
+    entityId: entity.entityId,
+    entityCode: entity.entityCode,
+    entitySnapshot: entity.entitySnapshot,
+    reportingPeriodKey: entryDate.slice(0, 7),
     memo:
       reference ||
       `Transfer ${fromAccount.accountName} to ${toAccount.accountName}`,
