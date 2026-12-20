@@ -394,6 +394,12 @@ entitySnapshot: {
       default: null,
     },
 
+    bonusLines: { type: [new mongoose.Schema({
+      category: { type: String, required: true },
+      reason: { type: String, required: true },
+      amount: { type: Number, required: true, min: 0.01 }
+    }, { _id: false })], default: undefined },
+    bonusTotal: { type: Number, min: 0 },
     grossPay: {
       type: Number,
       required: true,

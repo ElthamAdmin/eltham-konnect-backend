@@ -1,3 +1,21 @@
+function parsePayrollBonuses(rows = []) {
+  const allowed = ["Christmas", "Performance", "Attendance", "Punctuality", "Customer service", "Productivity", "Sales target", "Team achievement", "Long service", "Other"];
+  const seen = new Set();
+  let cents = 0;
+  if (!Array.isArray(rows) || rows.length > allowed.length) throw new Error("Invalid bonus list.");
+  const bonusLines = rows.map(row => {
+    const {category, amount, reason} = row || {};
+    if (!allowed.includes(category) || seen.has(category)) throw new Error("Select each bonus category only once.");
+    seen.add(category);
+    if (typeof reason !== "string" || !reason.trim() || reason.length > 180) throw new Error("Enter a short reason or evidence reference for each bonus.");
+    if (!["number","string"].includes(typeof amount) || !/^[0-9]{1,9}([.][0-9]{1,2})?$/.test(String(amount)) || Number(amount)<=0) throw new Error("Enter a positive JMD bonus with up to two decimal places.");
+    const value = Math.round(Number(amount)*100);
+    cents += value;
+    return {category, amount:value/100, reason:reason.trim()};
+  });
+  return {bonusLines, bonusTotal:cents/100};
+}
+
 const mongoose = require("mongoose");
 
 const Payroll = require("../models/Payroll");
@@ -1357,6 +1375,7 @@ const serializeEmployeePayslip = (payroll = {}) => ({
   compensationRateUnit:
     payroll.compensationRateUnit || "",
 
+  bonusLines: payroll.bonusLines || [], bonusTotal: payroll.bonusTotal || 0,
   grossPay:
     Number(payroll.grossPay || 0),
 
@@ -1674,13 +1693,17 @@ const leavePayrollAssessment =
 }
 
 
-const leaveAdjustedGrossPay =
+let leaveAdjustedGrossPay =
   leavePayrollAssessment
     .assessmentStatus === "Ready"
     ? leavePayrollAssessment
         .adjustedGrossPay
     : resolvedGrossPay;
 
+const {bonusLines, bonusTotal} = parsePayrollBonuses(req.body.bonusLines);
+if (bonusTotal && !["Payroll Ready","Locked"].includes(leavePayrollAssessment.attendancePeriodStatus)) throw new Error("Review attendance and mark it Payroll Ready before adding bonuses.");
+if (bonusTotal && normalizedStatutoryTreatment === "Employer-Assisted Net Pay" && !(Number(targetNetPay)>0)) throw new Error("Enter the total requested take-home including bonuses.");
+leaveAdjustedGrossPay = roundMoney(leaveAdjustedGrossPay + bonusTotal);
 validateStatutorySelection({
       statutoryTreatment:
         normalizedStatutoryTreatment,
@@ -1799,6 +1822,7 @@ validateStatutorySelection({
       message: "Payroll preview calculated successfully",
       data: {
                 ...calculation,
+        bonusLines, bonusTotal,
         ytdNisContext: {
           priorYtdNisInsurablePay:
             ytdNisContext
@@ -2176,6 +2200,10 @@ if (
     leavePayrollAssessment
       .adjustedGrossPay;
 }
+const {bonusLines, bonusTotal} = parsePayrollBonuses(req.body.bonusLines);
+if (bonusTotal && !["Payroll Ready","Locked"].includes(leavePayrollAssessment.attendancePeriodStatus)) throw new Error("Review attendance and mark it Payroll Ready before adding bonuses.");
+if (bonusTotal && normalizedStatutoryTreatment === "Employer-Assisted Net Pay" && !(Number(targetNetPay)>0)) throw new Error("Enter the total requested take-home including bonuses.");
+enteredGrossPay = roundMoney(enteredGrossPay + bonusTotal);
 
 validateStatutorySelection({
       statutoryTreatment:
@@ -2349,6 +2377,7 @@ validateStatutorySelection({
         : undefined;
 
     const newPayroll = await Payroll.create({
+        bonusLines, bonusTotal,
       payrollNumber: `PAY-${Date.now()}`,
       employeeId: finalEmployeeId,
       employeeName: finalEmployeeName,
@@ -2555,6 +2584,7 @@ grossPay:
               newPayroll.applyEmployeeStatutoryDeductions,
             applyEmployerStatutoryContributions:
               newPayroll.applyEmployerStatutoryContributions,
+        bonusLines, bonusTotal,
            enteredGrossPay,
 compensationGrossPay,
 
@@ -3505,7 +3535,7 @@ const approvePayroll = async (
             ? false
             : roundMoney(
                 payroll.grossPay
-              ) !== expectedGrossPay;
+              ) !== roundMoney(expectedGrossPay + Number(payroll.bonusTotal || 0));
 
         /*
          * A genuine attendance or leave change still
