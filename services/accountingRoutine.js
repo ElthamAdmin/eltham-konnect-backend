@@ -126,12 +126,13 @@ router.get("/",handle(async(req,res)=>{
   item.stale=!!s?.done&&history&&s.signature!==item.signature;
   item.done=!!s?.done&&!item.stale;
  }
- res.json({items,archive:[...by.values()],today:today()});
+ if(history)for(const i of items)if(!i.done&&!i.stale&&!i.exception)i.suggestion=propose(i);
+ res.json({items,yearEnd:history?await yearView():undefined,archive:[...by.values()],today:today()});
 }));
 router.post("/",handle(async(req,res)=>{
  const b=req.body||{},key=String(b.key||""),history=key.startsWith("H/"),date=today(),note=String(b.note||"").trim();
  check(typeof b.done==="boolean"&&Number.isInteger(b.revision)&&b.revision>=0&&note.length>=5&&note.length<=500,"Give a reason or evidence reference of 5 to 500 characters.");
- const list=history?await scan():schedule(yearOf(b.year)),item=list.find(i=>i.key===key);
+ const list=history?await scan():key.startsWith("Y/")?checks:schedule(yearOf(b.year)),item=list.find(i=>i.key===key);
  check(item,"This item has changed. Refresh first.");
  if(history&&b.done)check(!current(await State.findOne({_id:key}).lean()),"Clear the exception with a reason before approving.");
  if(history)check(item.signature===b.signature,"Source records changed. Refresh first.");
@@ -252,6 +253,54 @@ router.post("/exceptions",handle(async(req,res)=>{
   }
  },{readConcern:{level:"snapshot"},writeConcern:{w:"majority"}});
  }catch(e){if(e.code===11000)check(false,"Already updated. Refresh.");throw e}
+ res.json({batchId,count:rows.length});
+}));
+
+const Year=require("../models/FiscalYear");
+const checks=[
+ "Confirm all 2026 sales, expenses, payroll, payments and refunds through 31 December.",
+ "Reconcile cash, Dropbox, bank and business card balances to counts and statements.",
+ "Verify receivables, payables and owner drawings. Review financial effects of unresolved exceptions and document decisions.",
+ "Verify trial balance and retain final profit and loss, balance sheet and exceptions report.",
+ "Compare January opening assets and liabilities with December closing balances, including JMD, USD and cards. Check for duplicate entries.",
+ "Verify opening equity and outstanding invoices. Retain the opening balance comparison.",
+ "Verify customer points carried forward without reapplying historical deductions."
+].map((label,n)=>({key:"Y/2026/"+n,label,opening:n>=4,available:"2027-01-01"}));
+function propose(i){
+ if(i.kind==="Ledger"){
+  if(i.detail.includes("matches points value"))return "Amount matches EK Points";
+  if(i.detail.includes("matches discount"))return "Amount matches POS discount";
+  if(i.detail.startsWith("Original journal link missing"))return "Historical records incomplete";
+ }
+ if(i.kind==="Points"&&i.eligible)return "Historical records incomplete";
+ return "Further investigation required";
+}
+async function yearView(){
+ const years=await Year.find({fiscalYear:{$in:[2026,2027]}},"fiscalYear status allowPosting startDate endDate").lean();
+ const periods=await Period.find({fiscalYear:{$in:[2026,2027]}},"fiscalYear periodMonth startDate endDate status allowPosting validationStatus validationWarnings validationErrors").lean();
+ const states=await State.find({_id:/^Y\/2026\//}).lean();
+ return {years,periods,checks:checks.map(c=>{const s=states.find(x=>x._id===c.key);return {...c,done:!!s?.done,revision:s?.revision||0,events:s?.events||[]}})};
+}
+router.post("/year-notes",handle(async(req,res)=>{
+ const {rows}=req.body||{},actor=String(req.user.userId||req.user._id||"");
+ check(actor&&Array.isArray(rows)&&rows.length>0&&rows.length<=200&&new Set(rows.map(r=>r?.key)).size===rows.length,"Select 1–200 distinct checks.");
+ const batchId=crypto.randomUUID();
+ try{
+ await mongoose.connection.transaction(async session=>{
+  const items=new Map((await scan(session)).map(i=>[i.key,i]));
+  const prior=new Map((await State.find({_id:/^H\//}).session(session).lean()).map(s=>[s._id,s]));
+  const pending=rows.map(r=>{
+   const i=items.get(r?.key),s=prior.get(r?.key);
+   check(i&&!s?.done&&!current(s)&&i.signature===r.signature&&r.revision===(s?.revision||0)&&r.category===propose(i),"Review changed. Refresh before selecting again.");
+   return {i,r};
+  });
+  for(const {i,r} of pending){
+   const event={actor,batchId,name:req.user.fullName||req.user.email||actor,at:new Date(),category:r.category,source:i.detail,signature:i.signature,note:"Year-end triage only. "+(i.assessment||i.detail)+" · Unresolved. No posting or redemption authorized."};
+   const result=await State.findOneAndUpdate({_id:i.key,revision:r.revision},{$inc:{revision:1},$set:{done:false},$push:{exceptions:event}},{session,new:true,upsert:r.revision===0}).lean();
+   check(result,"Record changed. Refresh.");
+  }
+ },{readConcern:{level:"snapshot"},writeConcern:{w:"majority"}});
+ }catch(e){if(e.code===11000)check(false,"Already documented. Refresh.");throw e}
  res.json({batchId,count:rows.length});
 }));
 
