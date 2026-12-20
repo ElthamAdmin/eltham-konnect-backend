@@ -52,4 +52,5 @@ router.get("/receipt/:transactionNumber", protect, requirePermission("pos_receip
 router.get("/rewards-review", protect, require("../middleware/authMiddleware").requireAdmin, require("../services/rewardsReview"));
 
 router.post("/manager-action", protect, requirePermission("pos"), requirePermission("pos_manager_override"), require("../controllers/posController").postManagerAction);
+router.use("/accounting-routine", require("../services/accountingRoutine"));
 module.exports = router;

@@ -16,6 +16,7 @@ function group(a,n){
   if (/revers|restor|refund/i.test(a)) return "Reversal or refund";
   if (n>0) {
     if (/referral/i.test(a)) return "Referral";
+    if (/resolved from unmatched queue/i.test(a)) return "Unmatched package resolved";
     if (/warehouse/i.test(a)) return "Package";
     if (/game|rewards hub/i.test(a)) return "Game or prize";
   }
