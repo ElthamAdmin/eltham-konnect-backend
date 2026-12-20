@@ -1595,10 +1595,10 @@ const previewPayroll = async (req, res) => {
             payDate || payPeriod
           );
 
+    const cashRow = employeeId ? await PayrollCash.findById(cashKey(employeeId,payPeriod)).lean() : null;
+    if (cashRow?.postedPayroll) cashError("This cash payment is already reconciled.");
     const initialCalculationDate =
-      normalizePayrollDate(
-        initialScheduledPayDate
-      );
+      normalizePayrollDate(cashRow?.day || initialScheduledPayDate);
 
     let resolvedCompensation =
       await resolvePayrollCompensation({
@@ -1624,9 +1624,7 @@ const previewPayroll = async (req, res) => {
           );
 
     let calculationDate =
-      normalizePayrollDate(
-        scheduledPayDate
-      );
+      normalizePayrollDate(cashRow?.day || scheduledPayDate);
 
     /*
      * If resolving compensation changed the payroll frequency,
@@ -1664,9 +1662,7 @@ const previewPayroll = async (req, res) => {
             );
 
       calculationDate =
-        normalizePayrollDate(
-          scheduledPayDate
-        );
+        normalizePayrollDate(cashRow?.day || scheduledPayDate);
     }
 
     const resolvedGrossPay =
@@ -1832,7 +1828,8 @@ validateStatutorySelection({
               .includedPayrollNumbers,
         },
                 scheduledPayDate,
-        payDate: scheduledPayDate,
+        payDate: calculationDate,
+        cashRecorded: cashRow ? {amount:cashRow.amount,account:cashRow.account,day:cashRow.day,revision:cashRow.revision}:null,
         payFrequency:
           finalPayFrequency,
 
@@ -2077,6 +2074,8 @@ const createPayroll = async (req, res) => {
       });
     }
 
+    const cashRow = finalEmployeeId ? await PayrollCash.findById(cashKey(finalEmployeeId,payPeriod)).lean() : null;
+    if (cashRow?.postedPayroll) cashError("This cash payment is already reconciled.");
             let scheduledPayDate =
       finalPayFrequency === "Monthly"
         ? getScheduledMonthlyPayDate(
@@ -2087,9 +2086,7 @@ const createPayroll = async (req, res) => {
           );
 
     let calculationDate =
-      normalizePayrollDate(
-        scheduledPayDate
-      );
+      normalizePayrollDate(cashRow?.day || scheduledPayDate);
 
     /*
      * Resolve the employee's Active H2 compensation record.
@@ -2126,9 +2123,7 @@ const createPayroll = async (req, res) => {
           );
 
     calculationDate =
-      normalizePayrollDate(
-        scheduledPayDate
-      );
+      normalizePayrollDate(cashRow?.day || scheduledPayDate);
 
     /*
      * Resolve again if the controlled pay frequency changed
@@ -2376,7 +2371,10 @@ validateStatutorySelection({
           }
         : undefined;
 
+    matchCash(cashRow,{employeeId:finalEmployeeId,payPeriod,paidFromAccountNumber,payDate:calculationDate,
+      netPay:payrollBreakdown.netPay,cashRevision:req.body.cashRevision});
     const newPayroll = await Payroll.create({
+      cashRevision:cashRow?.revision, originalSchedule:cashRow?scheduledPayDate:undefined,
         bonusLines, bonusTotal,
       payrollNumber: `PAY-${Date.now()}`,
       employeeId: finalEmployeeId,
@@ -3370,7 +3368,9 @@ const approvePayroll = async (
           throw error;
         }
 
-                const approvalActorId = String(req.user?.userId || "").trim();
+                await checkCash(payroll,session);
+        if(payroll.cashRevision && historicalPaymentRequest.isHistorical) cashError("Review the cash record using regular approval. Historical overrides are unavailable.");
+        const approvalActorId = String(req.user?.userId || "").trim();
         const preparerId = String(payroll.createdByUserId || "").trim();
         const isAdmin = req.user?.role === "Admin";
 
@@ -4108,6 +4108,9 @@ await assertOwner({
   session,
 });
 
+      const recorded = await checkCash(payroll,session);
+      if(recorded && (account.currency!=="JMD" || account.accountType!=="Cash" || req.body?.cashRevision!==recorded.revision))
+        fail("Confirm the existing cash payment from the updated payroll register.");
       const net = cents(payroll.netPay);
       if (!net) {
         fail("Zero-cash payroll requires review; do not create a bank payment.");
@@ -4162,6 +4165,11 @@ await assertOwner({
         transactionDate: payroll.payDate,
       }], { session });
 
+      if(recorded){
+        const linked=await PayrollCash.updateOne({_id:recorded._id,revision:recorded.revision,postedPayroll:""},
+          {$set:{postedPayroll:payrollNumber,journal:journal.entryNumber,postedAt:new Date()}},{session});
+        if(linked.modifiedCount!==1) fail("Another posting has used this cash record.");
+      }
       payroll.status = "Paid";
       payroll.journalEntryNumber = journal.entryNumber;
       payroll.paidBy = actor;
@@ -4506,7 +4514,77 @@ const cancelPayroll = async (req, res) => {
   }
 };
 
+// Cash already handed over. Evidence only until the approved payroll journal posts.
+const cashSchema = new mongoose.Schema({
+  _id: String, employeeId: String, employeeName: String, period: String,
+  account: String, accountName: String, amount: Number, day: String,
+  evidence: String, actor: String, revision: String, postedPayroll: String,
+  journal: String, postedAt: Date, corrections: [mongoose.Schema.Types.Mixed]
+}, {timestamps:true, versionKey:false});
+const PayrollCash = mongoose.models.PayrollCash || mongoose.model("PayrollCash",cashSchema);
+const cashKey = (id,period) => JSON.stringify([String(id),String(period)]);
+const cashError = message => { throw Object.assign(new Error(message),{statusCode:409}); };
+const cashCents = value => {
+  if (!["number","string"].includes(typeof value) || !/^[0-9]{1,9}([.][0-9]{1,2})?$/.test(String(value)) || !(Number(value)>0))
+    cashError("Enter the exact positive cash amount to two decimal places.");
+  return Math.round(Number(value)*100);
+};
+function validateCash(b,today) {
+  if (![b.employeeId,b.period,b.day,b.account,b.evidence].every(x=>typeof x==="string"&&x.trim()&&x.length<=250)
+    || !/^\d{4}-(0[1-9]|1[0-2])$/.test(b.period) || !/^\d{4}-\d\d-\d\d$/.test(b.day)
+    || b.day.slice(0,7)!==b.period || formatDateForComparison(b.day)!==b.day || b.day>today)
+    cashError("Use an actual date within the pay month, an employee, cash account and evidence reference.");
+  if (b.confirmed!==true || b.evidence.trim().length<6) cashError("Confirm the unposted payment and give its supporting details.");
+  return cashCents(b.amount)/100;
+}
+const registerCash = async (req,res) => {
+  try {
+    if(req.user?.role!=="Admin") return res.status(403).json({message:"Administrator required."});
+    if(req.method==="GET") return res.json({data:await PayrollCash.find({postedPayroll:""}).sort({day:-1}).lean()});
+    const b=req.body;
+    const amount=validateCash(b,getJamaicaToday());
+    const key=cashKey(b.employeeId,b.period);
+    const [employee,account,existing,prior]=await Promise.all([
+      HREmployee.findOne({employeeId:b.employeeId,employmentStatus:"Active",payrollEnabled:{$ne:false}}),
+      FinancialAccount.findOne({accountNumber:b.account,status:"Active",accountType:"Cash",currency:"JMD"}),
+      Payroll.findOne({employeeId:b.employeeId,payPeriod:b.period,status:{$nin:["Reversed","Cancelled"]}}),
+      PayrollCash.findById(key).lean()
+    ]);
+    if (!employee || !account?.linkedChartAccountCode) cashError("Check employee and linked active JMD cash account.");
+    if (existing || prior?.postedPayroll) cashError("Payroll already exists. Review the payroll register.");
+    const fields={employeeId:b.employeeId, employeeName:employee.fullName, period:b.period, day:b.day,
+      account:b.account, accountName:account.accountName, amount, evidence:b.evidence.trim(),
+      actor:String(req.user.userId||getUserName(req.user)), revision:require("crypto").randomUUID(),postedPayroll:""};
+    if(prior){
+      if(prior.revision!==b.revision || typeof b.correction!=="string" || b.correction.trim().length<6 || b.correction.length>250)
+        cashError("Already recorded. Refresh the list before correcting an entry.");
+      const {corrections,...snapshot}=prior;
+      const updated=await PayrollCash.updateOne({_id:key,revision:prior.revision,postedPayroll:""},
+        {$set:fields,$push:{corrections:{snapshot,reason:b.correction.trim(),at:new Date(),by:fields.actor}}});
+      if(updated.modifiedCount!==1) cashError("Entry changed. Refresh before continuing.");
+    }else{
+      if(b.revision) cashError("Employee or period changed. Reload the record.");
+      await PayrollCash.create({_id:key,...fields});
+    }
+    return res.json({message:"Cash documented. The ledger has not changed."});
+  } catch(e){return res.status(e.statusCode||409).json({message:e.statusCode?e.message:"Could not record cash. Refresh and check for an existing entry."});}
+};
+function matchCash(row,p) {
+  if(!row && !p.cashRevision) return;
+  if(!row || row.postedPayroll || row.revision!==p.cashRevision || row.employeeId!==p.employeeId ||
+    row.period!==p.payPeriod || row.day!==formatDateForComparison(p.payDate) ||
+    row.account!==p.paidFromAccountNumber || cashCents(row.amount)!==cashCents(p.netPay))
+    cashError("Cash record changed or differs from payroll. Check actual date, account and final take-home. Rebuild any stale pending payroll.");
+}
+async function checkCash(p,session){
+  if (!p.employeeId) return;
+  const row=await PayrollCash.findById(cashKey(p.employeeId,p.payPeriod)).session(session);
+  matchCash(row,p);
+  return row;
+}
+
 module.exports = {
+  registerCash,
   getPayroll,
   getMyPayroll,
   getPayrollRegister,

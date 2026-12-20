@@ -48,6 +48,8 @@ entitySnapshot: {
       required: true,
       index: true,
     },
+    cashRevision: String,
+    originalSchedule: Date,
     payDate: {
       type: Date,
       default: null,

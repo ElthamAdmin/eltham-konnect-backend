@@ -27,6 +27,9 @@ const {
 } = require("../middleware/authMiddleware");
 
 const router = express.Router();
+const { registerCash } = require("../controllers/payrollController");
+router.get("/cash-register", protect, requireAdmin, registerCash);
+router.post("/cash-register", protect, requireAdmin, registerCash);
 
 router.get("/rule-coverage", protect, requireAdmin, async (req,res) => {
   try {
