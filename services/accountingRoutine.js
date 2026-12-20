@@ -10,7 +10,7 @@ const Customer=require("../models/Customer");
 const Market=require("../models/MarketplaceInvoice");
 const Log=require("../models/POSActionLog");
 const {SYSTEM_ACCOUNTS:A}=require("./accountingEngine/accountingConstants");
-const schema=new mongoose.Schema({_id:String,revision:Number,done:Boolean,signature:String,events:[mongoose.Schema.Types.Mixed]},{versionKey:false});
+const schema=new mongoose.Schema({_id:String,revision:Number,done:Boolean,signature:String,exceptions:[mongoose.Schema.Types.Mixed],events:[mongoose.Schema.Types.Mixed]},{versionKey:false});
 const State=mongoose.models.EKAccountingChecklist||mongoose.model("EKAccountingChecklist",schema);
 const today=()=>new Date(Date.now()-18000000).toISOString().slice(0,10);
 const iso=d=>d.toISOString().slice(0,10);
@@ -122,7 +122,7 @@ router.get("/",handle(async(req,res)=>{
  const by=new Map(states.map(s=>[s._id,s]));
  for(const item of items){
   const s=by.get(item.key);by.delete(item.key);
-  item.revision=s?.revision||0;item.events=s?.events||[];
+  item.exceptions=s?.exceptions||[];item.exception=current(s);item.revision=s?.revision||0;item.events=s?.events||[];
   item.stale=!!s?.done&&history&&s.signature!==item.signature;
   item.done=!!s?.done&&!item.stale;
  }
@@ -133,6 +133,7 @@ router.post("/",handle(async(req,res)=>{
  check(typeof b.done==="boolean"&&Number.isInteger(b.revision)&&b.revision>=0&&note.length>=5&&note.length<=500,"Give a reason or evidence reference of 5 to 500 characters.");
  const list=history?await scan():schedule(yearOf(b.year)),item=list.find(i=>i.key===key);
  check(item,"This item has changed. Refresh first.");
+ if(history&&b.done)check(!current(await State.findOne({_id:key}).lean()),"Clear the exception with a reason before approving.");
  if(history)check(item.signature===b.signature,"Source records changed. Refresh first.");
  if(!history&&b.done)check(item.available<=date,"This task is still in preview.");
  if(item.code==="close"&&b.done){
@@ -176,7 +177,7 @@ async function prepare(rows,actor,session=null){
  const prior=new Map(states.map(s=>[s._id,s]));
  const changes=rows.map(x=>{
   const i=by.get(x?.key),s=prior.get(x?.key);
-  check(i&&(i.verified||i.eligible)&&x.signature===i.signature&&x.revision===(s?.revision||0)&&!(s?.done&&s.signature===i.signature),"Selection changed or already approved. Refresh.");
+  check(i&&!current(s)&&(i.verified||i.eligible)&&x.signature===i.signature&&x.revision===(s?.revision||0)&&!(s?.done&&s.signature===i.signature),"Selection changed or already approved. Refresh.");
   const note=typeof x.note==="string"?x.note.trim():"";
   check(note.length>=5&&note.length<=500,"Enter evidence of 5 to 500 characters for "+i.id);
   const change={key:i.key,invoice:i.id,revision:x.revision,signature:i.signature,note,source:[i.detail,i.assessment,i.journals].filter(Boolean).join(" · ")};
@@ -219,6 +220,38 @@ router.post("/bulk",handle(async(req,res)=>{
   }
  },{readConcern:{level:"snapshot"},writeConcern:{w:"majority"}});
  }catch(e){if(e.code===11000)check(false,"Already saved. Refresh.");throw e}
+ res.json({batchId,count:rows.length});
+}));
+
+const categories=["Possible manual points deduction after checkout","Explained by EK Points","Explained by customer discount","Historical records incomplete","Possible opening balance difference","Supporting evidence unavailable","Further investigation required","Clear classification"];
+const benefits=["Unknown","Discount on invoice","Refund or credit provided","No benefit provided"];
+function current(s){const e=s?.exceptions?.at(-1);return e&&e.category!==categories[7]?e:null}
+router.post("/exceptions",handle(async(req,res)=>{
+ const {rows,category,benefit,note}=req.body||{};
+ const actor=String(req.user.userId||req.user._id||"");
+ check(actor&&categories.includes(category)&&typeof note==="string"&&note.trim().length>=5&&note.length<=500,"Choose a category and enter a note of 5 to 500 characters.");
+ check(Array.isArray(rows)&&rows.length>=1&&rows.length<=100&&new Set(rows.map(v=>v?.key)).size===rows.length,"Select 1–100 distinct open records.");
+ const manual=category===categories[0];
+ if(manual)check(benefits.includes(benefit)&&(benefit==="Unknown"||rows.length===1),"Record a known customer outcome individually.");
+ const batchId=crypto.randomUUID();
+ try{
+ await mongoose.connection.transaction(async session=>{
+  const items=new Map((await scan(session)).map(x=>[x.key,x]));
+  const states=new Map((await State.find({_id:/^H\//}).session(session).lean()).map(s=>[s._id,s]));
+  for(const row of rows){
+   const i=items.get(row?.key),s=states.get(row?.key);
+   check(i&&i.signature===row.signature&&row.revision===(s?.revision||0)&&!(s?.done&&s.signature===i.signature),"Record changed or completed. Refresh and review again.");
+   check(!manual||i.kind==="Points"||i.kind==="Balance","Manual deductions apply only to points or balance checks.");
+   check(category!==categories[4]||i.kind==="Balance","Select a balance check.");
+   check(category!==categories[7]||current(s),"No classification to clear.");
+   check(rows.length===1||(!current(s)&&manual&&i.kind==="Balance"&&i.live<i.net),"Group notes are limited to unclassified lower balances.");
+   const event={batchId,at:new Date(),actor,name:req.user.fullName||req.user.email||actor,source:i.detail,signature:i.signature,category,note:note.trim(),benefit:manual?benefit:""};
+   check(!current(s)||["category","benefit","note","signature"].some(k=>event[k]!==current(s)[k]),"This note is already recorded.");
+   const saved=await State.findOneAndUpdate({_id:i.key,revision:row.revision},{$inc:{revision:1},$set:{done:false},$push:{exceptions:event}},{new:true,session,upsert:row.revision===0}).lean();
+   check(saved,"Concurrent change. Refresh.");
+  }
+ },{readConcern:{level:"snapshot"},writeConcern:{w:"majority"}});
+ }catch(e){if(e.code===11000)check(false,"Already updated. Refresh.");throw e}
  res.json({batchId,count:rows.length});
 }));
 
