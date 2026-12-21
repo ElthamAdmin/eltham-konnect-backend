@@ -2371,6 +2371,7 @@ validateStatutorySelection({
           }
         : undefined;
 
+    if(cashRow&&!cashRow.funding)cashError("Post the cash to clearing before creating payroll.");
     matchCash(cashRow,{employeeId:finalEmployeeId,payPeriod,paidFromAccountNumber,payDate:calculationDate,
       netPay:payrollBreakdown.netPay,cashRevision:req.body.cashRevision});
     const newPayroll = await Payroll.create({
@@ -3368,7 +3369,8 @@ const approvePayroll = async (
           throw error;
         }
 
-                await checkCash(payroll,session);
+                const reviewCash=await checkCash(payroll,session);
+        if(reviewCash&&!reviewCash.funding)cashError("Post the cash to clearing before approval.");
         if(payroll.cashRevision && historicalPaymentRequest.isHistorical) cashError("Review the cash record using regular approval. Historical overrides are unavailable.");
         const approvalActorId = String(req.user?.userId || "").trim();
         const preparerId = String(payroll.createdByUserId || "").trim();
@@ -4044,15 +4046,20 @@ const payPayroll = async (req, res) => {
 
       if (payroll.status === "Paid") {
         const journal = journals[0];
-        const transaction = transactions[0];
+        const paidRow=payroll.cashRevision ? await PayrollCash.findById(cashKey(payroll.employeeId,payroll.payPeriod)).session(session):null;
+        const cleared=paidRow?.funding;
+        if(cleared && (paidRow.postedPayroll!==payrollNumber||paidRow.journal!==journal?.entryNumber||
+          paidRow.revision!==payroll.cashRevision||cleared.entity!==payroll.entityCode||transactions.length||
+          !journal||!fundedLines(journal,CLEAR_CODE,"credit",payroll.netPay)))fail("Review the clearing settlement.");
+        const transaction = cleared ? await verifyFunding(paidRow,session) : transactions[0];
 
         if (
-          journals.length !== 1 || transactions.length !== 1 ||
+          journals.length !== 1 || (!cleared && transactions.length !== 1) ||
           !payroll.journalEntryNumber || !payroll.entityCode ||
           journal.status !== "Posted" ||
           journal.entityCode !== payroll.entityCode ||
           journal.entryNumber !== payroll.journalEntryNumber ||
-          transaction.journalEntryNumber !== journal.entryNumber ||
+          (!cleared && transaction.journalEntryNumber !== journal.entryNumber) ||
           transaction.accountNumber !== payroll.paidFromAccountNumber ||
           cents(transaction.amount) !== cents(payroll.netPay)
         ) {
@@ -4111,14 +4118,20 @@ await assertOwner({
       const recorded = await checkCash(payroll,session);
       if(recorded && (account.currency!=="JMD" || account.accountType!=="Cash" || req.body?.cashRevision!==recorded.revision))
         fail("Confirm the existing cash payment from the updated payroll register.");
+      let originalCash=null;
+      if(recorded){
+        if(!recorded.funding) fail("Post this payment to payroll clearing first.");
+        if(recorded.funding.entity!==payroll.entityCode||recorded.funding.code!==account.linkedChartAccountCode||
+          req.body?.settleClearing!==true)fail("Review the employer, account and clearing confirmation.");
+        originalCash=await verifyFunding(recorded,session);
+        const chart=await clearingAccount(session);
+        if(!Number.isFinite(chart.currentBalance)||chart.currentBalance<recorded.amount)fail("Insufficient clearing balance. Reconcile before settlement.");
+      }
       const net = cents(payroll.netPay);
       if (!net) {
         fail("Zero-cash payroll requires review; do not create a bank payment.");
       }
-      if (
-        !Number.isFinite(Number(account.currentBalance)) ||
-        Number(account.currentBalance) < net / 100
-      ) {
+      if (!recorded && (!Number.isFinite(Number(account.currentBalance)) || Number(account.currentBalance) < net / 100)) {
         fail("The payroll account has insufficient or unverified funds.");
       }
 
@@ -4133,7 +4146,7 @@ await assertOwner({
       }
 
       const journal = await postPayrollPayment({
-        paymentAccount: account,
+        paymentAccount: recorded ? {linkedChartAccountCode:CLEAR_CODE} : account,
         payroll,
         paymentDate: payroll.payDate,
         user: req.user,
@@ -4151,7 +4164,9 @@ await assertOwner({
         session,
       });
 
-      const [transaction] = await AccountTransaction.create([{
+      if(recorded && (!fundedLines(journal,CLEAR_CODE,"credit",recorded.amount) ||
+        journal.lines.some(l=>l.accountCode===recorded.funding.code)))fail("Invalid clearing journal.");
+      const [transaction] = recorded ? [originalCash] : await AccountTransaction.create([{
         transactionNumber: `TRN-PAY-${payrollNumber}`,
         accountNumber: account.accountNumber,
         accountName: account.accountName,
@@ -4179,7 +4194,7 @@ await assertOwner({
       result = {
         success: true,
         alreadyPosted: false,
-        message: "Payroll paid and posted successfully.",
+        message: recorded ? "Payroll settled against clearing. Cash was not reduced again." : "Payroll paid and posted successfully.",
         data: payroll,
         journalEntryNumber: journal.entryNumber,
         transactionNumber: transaction.transactionNumber,
@@ -4514,8 +4529,104 @@ const cancelPayroll = async (req, res) => {
   }
 };
 
-// Cash already handed over. Evidence only until the approved payroll journal posts.
+// Each revision has one immutable funding reference and one eventual settlement.
+const CLEAR_CODE = "1198";
+const CLEAR_NAME = "Early payroll clearing";
+const ChartCash = require("../models/ChartOfAccount");
+const CashJournal = require("../models/JournalEntry");
+async function clearingAccount(session,create=false) {
+  const query={accountCode:CLEAR_CODE};
+  if(await FinancialAccount.findOne({linkedChartAccountCode:CLEAR_CODE}).session(session))
+    cashError("1198 is linked to a financial account. Stop and review.");
+  let chart=await ChartCash.findOne(query).session(session);
+  if(!chart && create) {
+    [chart]=await ChartCash.create([{...query,accountName:CLEAR_NAME,accountCategory:"Asset",accountType:"Current Asset",
+      normalBalance:"Debit",isSystemAccount:true,allowManualEntries:false,status:"Active"}],{session});
+  }
+  if(!chart||chart.accountName!==CLEAR_NAME||chart.accountCategory!=="Asset"||chart.normalBalance!=="Debit"||
+    chart.status!=="Active"||!chart.isSystemAccount||chart.allowManualEntries)
+    cashError("Chart code 1198 is unavailable for payroll clearing. Review before posting.");
+  return chart;
+}
+const cashRef=r=>"EPC-"+r.revision;
+const fundedLines=(j,code,side,amount)=>j.lines.filter(l=>l.accountCode===code).length===1 &&
+  j.lines.some(l=>l.accountCode===code && Number(l[side])===amount && !Number(l[side==="debit"?"credit":"debit"]));
+async function verifyFunding(row,session) {
+  const ref=cashRef(row);
+  const journals=await CashJournal.find({reference:ref}).limit(2).session(session);
+  const txs=await AccountTransaction.find({reference:ref}).limit(2).session(session);
+  const j=journals[0],t=txs[0],f=row.funding;
+  if(!f || journals.length!==1||txs.length!==1||j.status!=="Posted"||j.sourceModule!=="Payroll"||
+    j.entryNumber!==f.journal||j.entityCode!==f.entity||j.lines.length!==2||
+    !fundedLines(j,CLEAR_CODE,"debit",row.amount)||!fundedLines(j,f.code,"credit",row.amount)||
+    t.isReversed||t.transactionNumber!==f.transaction||t.transactionType!=="Payroll Payment"||t.journalEntryNumber!==j.entryNumber||
+    t.accountNumber!==row.account||t.linkedChartAccountCode!==f.code||t.amount!==row.amount||
+    formatDateForComparison(t.transactionDate)!==row.day||formatDateForComparison(j.entryDate)!==row.day)
+    cashError("Original payroll cash transaction and journal must match before settlement.");
+  return t;
+}
+async function fundCash(b,user){
+  if(b.confirmed!==true||![b.employeeId,b.period,b.revision,b.account,b.day].every(x=>typeof x==="string"&&x))
+    cashError("Confirm the individual cash record first.");
+  const session=await mongoose.startSession();
+  try {
+    return await session.withTransaction(async()=>{
+      const row=await PayrollCash.findById(cashKey(b.employeeId,b.period)).session(session);
+      if(!row||row.revision!==b.revision||row.account!==b.account||row.day!==b.day||
+        cashCents(row.amount)!==cashCents(b.amount))cashError("Entry changed. Refresh the register.");
+      if(row.funding){
+        await verifyFunding(row,session);
+        return {message:"Already posted to clearing. No additional withdrawal."};
+      }
+      if(row.postedPayroll) cashError("Already reconciled.");
+      validateCash({employeeId:row.employeeId,period:row.period,day:row.day,account:row.account,
+        evidence:row.evidence,amount:row.amount,confirmed:true},getJamaicaToday());
+      const existing=await Payroll.find({employeeId:row.employeeId,payPeriod:row.period,
+        status:{$nin:["Reversed","Cancelled"]}}).limit(2).session(session);
+      if(existing.length>1||existing.some(p=>!["Pending","Approved"].includes(p.status)||p.journalEntryNumber||p.historicalPayment?.isHistorical))
+        cashError("Review existing payroll postings before funding.");
+      if(existing.length)matchCash(row,existing[0]);
+      const reference=cashRef(row);
+      if(await CashJournal.findOne({reference}).session(session)||await AccountTransaction.findOne({reference}).session(session))
+        cashError("An existing transaction needs reconciliation.");
+      const context=await require("../services/operatingEntityService").operatingEntity(row.day,session);
+      if(!context?.entityCode||existing.some(p=>p.entityCode!==context.entityCode))cashError("Check payroll employer.");
+      const account=await FinancialAccount.findOne({accountNumber:row.account,status:"Active",currency:"JMD",accountType:"Cash"}).session(session);
+      const code=account?.linkedChartAccountCode;
+      if(!code||["1000","1020",CLEAR_CODE].includes(code))cashError("Use a verified active petty cash account.");
+      await assertOwner({recordType:"FinancialAccount",record:account,entityCode:context.entityCode,session});
+      const cash=await ChartCash.findOne({accountCode:code,status:"Active"}).session(session);
+      if(!cash||cash.normalBalance!=="Debit"||cash.accountCategory!=="Asset"||
+        !Number.isFinite(account.currentBalance)||account.currentBalance!==cash.currentBalance||cash.currentBalance<row.amount||
+        await FinancialAccount.countDocuments({linkedChartAccountCode:code}).session(session)!==1)
+        cashError("Check the cash ledger link, balance and available funds.");
+      await clearingAccount(session,true);
+      const date=new Date(row.day+"T12:00:00Z"), actor=getUserName(user);
+      const memo="Cash already given · "+row.employeeId+" · "+row.period;
+      const j=await require("../services/accountingEngine/journalService").postJournalEntry({
+        session,entryDate:row.day,entityCode:context.entityCode,entityId:context.entityId,entitySnapshot:context.entitySnapshot,
+        reportingPeriodKey:row.period,reference,sourceModule:"Payroll",createdBy:actor,memo,
+        lines:[{accountCode:CLEAR_CODE,debit:row.amount,credit:0,description:memo},
+               {accountCode:code,debit:0,credit:row.amount,description:memo}]
+      });
+      const updated=await FinancialAccount.findById(account._id).session(session);
+      if(updated?.currentBalance!==roundMoney(account.currentBalance-row.amount))cashError("Cash balance verification failed.");
+      const [t]=await AccountTransaction.create([{transactionNumber:"TRN-"+reference,
+        accountNumber:account.accountNumber,accountName:account.accountName,linkedChartAccountCode:code,
+        journalEntryNumber:j.entryNumber,ledgerReference:j.entryNumber,transactionType:"Payroll Payment",
+        amount:row.amount,reference,notes:memo,transactionDate:date}],{session});
+      const funding={journal:j.entryNumber,transaction:t.transactionNumber,entity:context.entityCode,code,actor,at:new Date()};
+      const result=await PayrollCash.updateOne({_id:row._id,revision:row.revision,postedPayroll:"",funding:{$exists:false}},
+        {$set:{funding}},{session});
+      if(result.modifiedCount!==1)cashError("Cash record changed. Refresh before retrying.");
+      await verifyFunding({...row.toObject(),funding},session);
+      return {message:"Cash posted once to 1198. Awaiting payroll settlement. Journal "+j.entryNumber};
+    });
+  } finally {await session.endSession()}
+}
+
 const cashSchema = new mongoose.Schema({
+  funding: {type:mongoose.Schema.Types.Mixed,default:undefined},
   _id: String, employeeId: String, employeeName: String, period: String,
   account: String, accountName: String, amount: Number, day: String,
   evidence: String, actor: String, revision: String, postedPayroll: String,
@@ -4542,6 +4653,7 @@ const registerCash = async (req,res) => {
     if(req.user?.role!=="Admin") return res.status(403).json({message:"Administrator required."});
     if(req.method==="GET") return res.json({data:await PayrollCash.find({postedPayroll:""}).sort({day:-1}).lean()});
     const b=req.body;
+    if(b.action==="fund")return res.json(await fundCash(b,req.user));
     const amount=validateCash(b,getJamaicaToday());
     const key=cashKey(b.employeeId,b.period);
     const [employee,account,existing,prior]=await Promise.all([
@@ -4551,6 +4663,7 @@ const registerCash = async (req,res) => {
       PayrollCash.findById(key).lean()
     ]);
     if (!employee || !account?.linkedChartAccountCode) cashError("Check employee and linked active JMD cash account.");
+    if(prior?.funding)cashError("A posted cash entry cannot be edited.");
     if (existing || prior?.postedPayroll) cashError("Payroll already exists. Review the payroll register.");
     const fields={employeeId:b.employeeId, employeeName:employee.fullName, period:b.period, day:b.day,
       account:b.account, accountName:account.accountName, amount, evidence:b.evidence.trim(),
@@ -4559,7 +4672,7 @@ const registerCash = async (req,res) => {
       if(prior.revision!==b.revision || typeof b.correction!=="string" || b.correction.trim().length<6 || b.correction.length>250)
         cashError("Already recorded. Refresh the list before correcting an entry.");
       const {corrections,...snapshot}=prior;
-      const updated=await PayrollCash.updateOne({_id:key,revision:prior.revision,postedPayroll:""},
+      const updated=await PayrollCash.updateOne({_id:key,revision:prior.revision,postedPayroll:"",funding:{$exists:false}},
         {$set:fields,$push:{corrections:{snapshot,reason:b.correction.trim(),at:new Date(),by:fields.actor}}});
       if(updated.modifiedCount!==1) cashError("Entry changed. Refresh before continuing.");
     }else{
