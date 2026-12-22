@@ -368,11 +368,55 @@ const catchResponse = (res, error) => {
     });
 };
 
+// Owner-confirmed classifications. Only exact historical IDs are covered.
+const personalIds = new Set(["DEBT-1782075474065","DEBT-1782075614172","DEBT-1778817296647"]);
+const edgeId = "DEBT-1778817466775";
+const legacy = id => personalIds.has(id) || id === edgeId;
+const blockLegacy = id => {
+  if (legacy(id)) fail("This account is for statement tracking only. No ledger actions are available.");
+};
+function slicePortfolio(all, history, personal) {
+  const debts = all.filter(d => personalIds.has(d.debtNumber) === personal).map(d => {
+    if (!legacy(d.debtNumber)) return d;
+    const conflict = Boolean((d.currency && d.currency !== "JMD") ||
+      (d.entityCode && (personal || d.entityCode !== "EK-SP-2026")));
+    return {...d, trackerOnly:true, conflict, currency:conflict ? undefined : "JMD",
+      ownerLabel:conflict ? "Review ownership" : personal ? "Personal" : "EK-SP-2026"};
+  });
+  const payments = history.filter(p => personalIds.has(p.debtNumber) === personal);
+  return {debts,payments};
+}
+const saveStatement = async (req,res) => {
+  try {
+    if(req.user?.role !== "Admin") fail("Admin access required.",403);
+    const id=req.params.debtNumber;
+    if(!legacy(id)) fail("Select an eligible tracker.",400);
+    const b=req.body || {};
+    const asOf=date(b.asOf,"Statement date");
+    if(asOf>today()) fail("Choose a statement date through today.",400);
+    if(typeof b.amount!=="string" || !/^\d{1,10}(\.\d{1,2})?$/.test(b.amount)) fail("Enter a non-negative balance with up to two decimal places.",400);
+    const amount=cents(b.amount,"Balance")/100;
+    await mongoose.connection.transaction(async session=>{
+      const d=await DebtAccount.findOne({debtNumber:id}).session(session).lean();
+      if(!d || slicePortfolio([d],[],personalIds.has(id)).debts[0].conflict)
+        fail("Review account ownership or currency.");
+      const list=d.statementReviews || [], last=list.at(-1);
+      if(last && last.asOf===asOf && last.amount===amount) return;
+      if(b.version!==list.length || (last && last.asOf>asOf)) fail("Refresh and use the latest statement date or a later date.");
+      const entry={asOf,amount,recordedAt:new Date(),actor:String(req.user.userId || req.user._id || req.user.email)};
+      const result=await DebtAccount.updateOne({_id:d._id},{$push:{statementReviews:entry}},{session,runValidators:true});
+      if(result.modifiedCount!==1) fail("Could not save statement.");
+      await audit(req,session,"DEBT_STATEMENT_REVIEW",d,{asOf,revision:list.length+1});
+    });
+    return res.json({success:true});
+  } catch(error){return catchResponse(res,error);}
+};
+
 const getDebtManagerData = async (req, res) => {
   try {
     const [
-      debts,
-      payments,
+      allDebts,
+      allPayments,
       chartAccounts,
       financialAccounts,
       entities,
@@ -412,15 +456,20 @@ const getDebtManagerData = async (req, res) => {
         .lean(),
     ]);
 
-    const confirmed = debts.every(
-      (debt) => debt.currency === "JMD"
-    );
+    const personal=req.query.portfolio==="Personal";
+    const canReview=req.user?.role==="Admin";
+    if(personal&&!canReview) fail("Admin access required.",403);
+    const {debts,payments}=slicePortfolio(allDebts,allPayments,personal);
+    const postingDebts=debts.filter(d=>!d.trackerOnly);
+    const confirmed=postingDebts.every(d=>d.currency==="JMD");
+    for(const d of debts) if(d.statementReviews) d.statementReviews=d.statementReviews.map(({amount,asOf})=>({amount,asOf}));
 
     res.set("Cache-Control", "no-store");
 
     return res.json({
       success: true,
       data: {
+        statementTracking:true,canReview,portfolio:personal?"Personal":"Business",
         debts,
         payments,
         chartAccounts,
@@ -429,16 +478,16 @@ const getDebtManagerData = async (req, res) => {
 
         summary: {
           totalStartingDebt: confirmed
-            ? sum(debts, "startingBalance")
+            ? sum(postingDebts, "startingBalance")
             : null,
 
           totalCurrentDebt: confirmed
-            ? sum(debts, "currentBalance")
+            ? sum(postingDebts, "currentBalance")
             : null,
 
           monthlyRequired: confirmed
             ? sum(
-                debts.filter(
+                postingDebts.filter(
                   (debt) => debt.status === "Active"
                 ),
                 "monthlyPayment"
@@ -540,6 +589,7 @@ const createDebtAccount = async (req, res) => {
 
 const updateDebtAccount = async (req, res) => {
   try {
+    blockLegacy(req.params.debtNumber);
     const debt = await mongoose.connection.transaction(
       async (session) => {
         const record = await DebtAccount.findOne({
@@ -616,6 +666,7 @@ const updateDebtAccount = async (req, res) => {
 
 const recordDebtPayment = async (req, res) => {
   try {
+    blockLegacy(req.params.debtNumber);
     const body = req.body || {};
     const mode = body.mode;
 
@@ -1154,6 +1205,7 @@ const recordDebtPayment = async (req, res) => {
 };
 
 module.exports = {
+  saveStatement,
   getDebtManagerData,
   createDebtAccount,
   updateDebtAccount,

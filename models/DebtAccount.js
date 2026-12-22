@@ -9,6 +9,10 @@ const schema = new mongoose.Schema(
       immutable: true,
     },
 
+    statementReviews: {type:[new mongoose.Schema({
+      asOf:{type:String,required:true},amount:{type:Number,min:0,required:true},
+      recordedAt:{type:Date,required:true},actor:{type:String,required:true}
+    },{_id:false})],default:undefined},
     creationRequestHash: {
       type: String,
       default: undefined,
