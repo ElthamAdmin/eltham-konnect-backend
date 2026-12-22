@@ -386,6 +386,68 @@ function slicePortfolio(all, history, personal) {
   const payments = history.filter(p => personalIds.has(p.debtNumber) === personal);
   return {debts,payments};
 }
+const payday="PERSONAL-NCB-PAYDAY";
+personalIds.add(payday);
+const profileFields=["asOf","statementDate","statement","current","limit","available","credit","payment","due","end","apr","monthlyRate","interest","fees"];
+function validateReview(raw){
+  const out={};
+  for(const key of profileFields){
+    const v=raw[key];
+    if(v==null||v==="")continue;
+    if(["asOf","statementDate","due","end"].includes(key)){
+      out[key]=date(v,key);continue;
+    }
+    const rate=key==="apr"||key==="monthlyRate";
+    if(!(rate?/^\d{1,3}(\.\d{1,5})?$/:/^\d{1,10}(\.\d{1,2})?$/).test(String(v)) || !["string","number"].includes(typeof v))fail("Check "+key,400);
+    out[key]=Number(v);
+  }
+  if(!out.asOf||out.asOf>today()||out.statementDate>out.asOf)fail("Check balance and statement dates.",400);
+  if((out.statement===undefined)!==(!out.statementDate))fail("Supply both statement date and balance.",400);
+  if(out.current===undefined && out.statement===undefined)fail("Enter a balance.",400);
+  if(out.credit && out.current!==0)fail("A credit requires zero outstanding debt.",400);
+  if(out.due && out.statementDate && out.due<out.statementDate)fail("Check the due date.",400);
+  return out;
+}
+const saveTracking=async(req,res)=>{
+ try{
+  if(req.user?.role!=="Admin")fail("Administrator access required.",403);
+  const batch=req.body?.format==="EKOS-Debt-2";
+  const rows=batch?req.body.accounts:[req.body];
+  if(!Array.isArray(rows)||rows.length!==(batch?5:1)||rows.some(x=>!x||!legacy(x.id))||new Set(rows.map(x=>x.id)).size!==rows.length)fail("Invalid tracker selection.",400);
+  await requiredIndex(DebtAccount,"debtNumber");
+  await mongoose.connection.transaction(async session=>{
+    for(const row of rows){
+      const values=validateReview(row);
+      let d=await DebtAccount.findOne({debtNumber:row.id}).session(session).lean();
+      if(!d&&batch&&row.id===payday&&row.name==="NCB Payday Loan"&&values.current>0){
+        if(await DebtAccount.findOne({debtName:/pay[ -]?day/i}).session(session))fail("Review existing payday loan first.");
+        const [created]=await DebtAccount.create([{debtNumber:payday,debtName:row.name,lenderName:"NCB",debtType:"Loan",currency:"JMD",startingBalance:values.current,currentBalance:values.current,monthlyPayment:values.payment,status:"Active"}],{session});
+        d=created.toObject();
+      }
+      if(!d||(batch&&d.debtName.trim()!==row.name)||slicePortfolio([d],[],personalIds.has(row.id)).debts[0].conflict)fail("Check tracker name, owner or currency.");
+      const list=d.balanceReviews||[],last=list.at(-1);
+      const fingerprint=hash(values);
+      if(batch&&list.some(x=>x.initial&&x.fingerprint===fingerprint))continue;
+      if(batch&&list.length)fail("Existing balance reviews found. Use individual updates.");
+      if(!batch&&last?.fingerprint===fingerprint)continue;
+      if(!batch&&row.version!==list.length)fail("Refresh before saving.");
+      if(last&&last.asOf>values.asOf)fail("Balance date precedes latest review.");
+      const prior=d.statementReviews?.at(-1);
+      if(prior&&(!values.statementDate||prior.asOf>values.statementDate||(batch&&prior.asOf===values.statementDate&&prior.amount!==values.statement)))fail("Existing statement differs. Review before saving.");
+      const actor=String(req.user.userId||req.user._id||req.user.email),recordedAt=new Date();
+      const push={balanceReviews:{...values,actor,recordedAt,initial:batch,fingerprint}};
+      if(values.statementDate&&(prior?.asOf!==values.statementDate||prior?.amount!==values.statement)){
+        push.statementReviews={asOf:values.statementDate,amount:values.statement,recordedAt,actor};
+      }
+      const saved=await DebtAccount.updateOne({_id:d._id},{$push:push},{session,runValidators:true});
+      if(saved.modifiedCount!==1)fail("Could not save tracker.");
+      await audit(req,session,"DEBT_BALANCE_REVIEW",d,{asOf:values.asOf,revision:list.length+1});
+    }
+  });
+  return res.json({success:true});
+ }catch(error){return catchResponse(res,error);}
+};
+
 const saveStatement = async (req,res) => {
   try {
     if(req.user?.role !== "Admin") fail("Admin access required.",403);
@@ -400,6 +462,7 @@ const saveStatement = async (req,res) => {
       const d=await DebtAccount.findOne({debtNumber:id}).session(session).lean();
       if(!d || slicePortfolio([d],[],personalIds.has(id)).debts[0].conflict)
         fail("Review account ownership or currency.");
+      if(d.balanceReviews?.length)fail("Refresh Debt Manager to update balances.");
       const list=d.statementReviews || [], last=list.at(-1);
       if(last && last.asOf===asOf && last.amount===amount) return;
       if(b.version!==list.length || (last && last.asOf>asOf)) fail("Refresh and use the latest statement date or a later date.");
@@ -460,6 +523,7 @@ const getDebtManagerData = async (req, res) => {
     const canReview=req.user?.role==="Admin";
     if(personal&&!canReview) fail("Admin access required.",403);
     const {debts,payments}=slicePortfolio(allDebts,allPayments,personal);
+    for(const d of debts) if(d.balanceReviews)d.balanceReviews=d.balanceReviews.map(r=>Object.fromEntries(profileFields.filter(k=>r[k]!=null).map(k=>[k,r[k]])));
     const postingDebts=debts.filter(d=>!d.trackerOnly);
     const confirmed=postingDebts.every(d=>d.currency==="JMD");
     for(const d of debts) if(d.statementReviews) d.statementReviews=d.statementReviews.map(({amount,asOf})=>({amount,asOf}));
@@ -469,7 +533,7 @@ const getDebtManagerData = async (req, res) => {
     return res.json({
       success: true,
       data: {
-        statementTracking:true,canReview,portfolio:personal?"Personal":"Business",
+        balanceTracking:true,statementTracking:true,canReview,portfolio:personal?"Personal":"Business",
         debts,
         payments,
         chartAccounts,
@@ -1205,6 +1269,7 @@ const recordDebtPayment = async (req, res) => {
 };
 
 module.exports = {
+  saveTracking,
   saveStatement,
   getDebtManagerData,
   createDebtAccount,

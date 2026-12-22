@@ -4,6 +4,7 @@ const router = express.Router();
 const { protect, requirePermission } = require("../middleware/authMiddleware");
 
 const {
+  saveTracking,
   saveStatement,
   getDebtManagerData,
   createDebtAccount,
@@ -17,4 +18,5 @@ router.put("/:debtNumber", protect, requirePermission("finance"), updateDebtAcco
 router.post("/:debtNumber/payments", protect, requirePermission("finance"), recordDebtPayment);
 
 router.post("/:debtNumber/statements", protect, requirePermission("finance"), saveStatement);
+router.post("/balance-reviews",protect,requirePermission("finance"),saveTracking);
 module.exports = router;

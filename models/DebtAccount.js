@@ -9,6 +9,12 @@ const schema = new mongoose.Schema(
       immutable: true,
     },
 
+    balanceReviews:{type:[new mongoose.Schema({
+      asOf:{type:String,required:true},statementDate:String,statement:Number,current:Number,
+      limit:Number,available:Number,credit:Number,payment:Number,due:String,end:String,
+      apr:Number,monthlyRate:Number,interest:Number,fees:Number,actor:String,recordedAt:Date,
+      initial:Boolean,fingerprint:String
+    },{_id:false})],default:undefined},
     statementReviews: {type:[new mongoose.Schema({
       asOf:{type:String,required:true},amount:{type:Number,min:0,required:true},
       recordedAt:{type:Date,required:true},actor:{type:String,required:true}
