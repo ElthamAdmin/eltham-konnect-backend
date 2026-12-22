@@ -208,6 +208,7 @@ const calculateJamaicanPayroll = async ({
   }
 
   const payrollDate = normalizePayrollDate(payDate || payPeriod);
+  const monthly2027=heartMonth({payDate:payrollDate,payPeriod:payPeriod||payrollDate.toISOString().slice(0,7),payFrequency});
   const rule = await getStatutoryRuleForDate(payrollDate);
   const frequency =
   getFrequencySettings(
@@ -303,7 +304,8 @@ const nisEmployer =
   const educationTaxEmployer = roundMoney(
     educationTaxBase * rule.employerRates.educationTax
   );
-  const heartEmployer = roundMoney(heartBase * rule.employerRates.heart);
+  // 2027 initial estimate only. Controller resolves the full month before display or save.
+  const heartEmployer = monthly2027 ? jmHeart(heartCents(gross))/100 : roundMoney(heartBase * rule.employerRates.heart);
 
   const paye = calculatePaye({
     statutoryIncome,
@@ -381,7 +383,85 @@ const nisEmployer =
   };
 };
 
+
+// JM 2027 monthly payroll. Calculate in cents and round once per employer.
+function heartGuard(ok,message){
+  if(!ok)throw Object.assign(new Error(message),{statusCode:409});
+}
+function heartCents(n){
+  const c=Math.round(n*100);
+  heartGuard(Number.isFinite(n)&&n>=0&&Number.isSafeInteger(c)&&Math.abs(n*100-c)<0.0001,"Check payroll amounts before calculating HEART.");
+  return c;
+}
+function jmHeart(c){
+  heartGuard(Number.isSafeInteger(c)&&c>=0,"Invalid monthly pay.");
+  return c>1444400?Number((BigInt(c)*3n+50n)/100n):0;
+}
+function heartMonth(p){
+  const date=normalizePayrollDate(p.payDate||p.payPeriod).toISOString().slice(0,10);
+  if(!date.startsWith("2027-")&&!String(p.payPeriod).startsWith("2027-"))return null;
+  heartGuard(date.slice(0,7)===p.payPeriod,"Review payroll with a payment outside its pay month separately.");
+  heartGuard(String(p.payFrequency).toLowerCase()==="monthly","2027 rules are configured only for monthly payroll.");
+  if(p.historicalPayment?.isHistorical){
+    heartGuard(p.historicalPayment.actualPaymentDate&&new Date(p.historicalPayment.actualPaymentDate).toISOString().slice(0,7)===p.payPeriod,"Review the actual payment month before historical approval.");
+  }
+  return date;
+}
+function heartPlan(rows,p,mode){
+  const list=[...rows].sort((a,b)=>a.statutoryRuleSnapshot?.monthlyHeart?.position-b.statutoryRuleSnapshot?.monthlyHeart?.position);
+  let prior=0,paidPrefix=true;
+  for(const [i,r] of list.entries()){
+    const mark=r.statutoryRuleSnapshot?.monthlyHeart;
+    heartGuard(mark?.position===i+1&&mark.month===p.payPeriod&&heartMonth(r)&&r.payPeriod===p.payPeriod,"Review prior HEART allocation or payment month.");
+    const after=prior+heartCents(r.grossPay);
+    heartGuard(mark.priorGrossCents===prior&&heartCents(r.heartEmployer)===jmHeart(after)-jmHeart(prior),"Prior monthly HEART does not reconcile.");
+    if(r.status==="Approved")paidPrefix=false;
+    if(r.status==="Paid")heartGuard(paidPrefix,"Review out-of-order payroll settlement.");
+    prior=after;
+  }
+  if(mode==="pay"||mode==="cancel"){
+    const target=mode==="pay"?list.find(x=>x.status==="Approved"):list.at(-1);
+    heartGuard(target&&target.payrollNumber===p.payrollNumber,mode==="pay"?
+      "Settle approved payroll in approval order. Next: "+(target?.payrollNumber||"review required"):
+      "Cancel approved records in reverse approval order. Review "+(target?.payrollNumber||"the month")+" first.");
+    return;
+  }
+  const after=prior+heartCents(p.grossPay);
+  const amount=jmHeart(after)-jmHeart(prior);
+  const employer=heartCents(p.nisEmployer)+heartCents(p.nhtEmployer)+heartCents(p.educationTaxEmployer)+amount;
+  p.heartEmployer=amount/100;
+  p.totalEmployerContributions=employer/100;
+  p.totalPayrollCost=(heartCents(p.grossPay)+employer)/100;
+  p.statutoryRuleSnapshot={...p.statutoryRuleSnapshot,monthlyHeart:{
+    position:list.length+1,month:p.payPeriod,priorGrossCents:prior,totalGrossCents:after,
+    employerTotalCents:jmHeart(after),allocationCents:amount,provisional:mode==="preview"
+  }};
+  p.markModified?.("statutoryRuleSnapshot");
+}
+async function resolveHeart(p,mode,session=null){
+  if(mode==="cancel"&&p.status!=="Approved")return;
+  const day=heartMonth(p);
+  if(!day)return;
+  heartGuard(mode==="preview"||session?.inTransaction(),"A payroll transaction is required.");
+  // operatingEntity takes the same transactional write lock used for employer changes.
+  const {operatingEntity}=require("./operatingEntityService");
+  const entity=await operatingEntity(day,session);
+  if(mode!=="preview")heartGuard(p.entityCode===entity.entityCode&&String(p.entityId)===String(entity.entityId),"Verify the payroll employer.");
+  if(mode!=="cancel"){
+    heartGuard(p.applyEmployerStatutoryContributions!==false&&p.statutoryTreatment!=="Documented Exemption","2027 documented exemptions require separate employer eligibility review.");
+    const active=await PayrollStatutoryRule.find({countryCode:"JM",status:"Active",effectiveFrom:{$lte:new Date(day+"T12:00:00Z")},$or:[{effectiveTo:null},{effectiveTo:{$gte:new Date(day+"T12:00:00Z")}}]}).session(session).lean();
+    const r=active[0],s=p.statutoryRuleSnapshot;
+    heartGuard(active.length===1&&r.ruleCode===p.statutoryRuleCode&&String(r._id)===String(p.statutoryRuleId)&&r.employerRates.heart===0.03&&s?.employerRates?.heart===0.03&&r.payeThresholds.monthly===s.payeThresholds.monthly,"Review active 2027 payroll rule and saved calculation.");
+  }
+  const start=new Date(p.payPeriod+"-01T00:00:00Z"),end=new Date(start);
+  end.setUTCMonth(end.getUTCMonth()+1);
+  const rows=await require("../models/Payroll").find({status:{$in:["Approved","Paid"]},$or:[{payPeriod:p.payPeriod},{payDate:{$gte:start,$lt:end}}]}).session(session).lean();
+  for(const row of rows)heartGuard(row.entityCode===entity.entityCode&&String(row.entityId)===String(entity.entityId),"Review mixed or missing employers in this payroll month.");
+  heartPlan(rows,p,mode);
+}
+
 module.exports = {
+  resolveHeart, heartPlan, jmHeart,
   calculateJamaicanPayroll,
   ensureDefaultPayrollRules,
   getStatutoryRuleForDate,

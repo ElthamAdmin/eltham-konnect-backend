@@ -33,7 +33,7 @@ const AccountTransaction = require("../models/AccountTransaction");
 const { writeAuditLog } = require("../utils/auditLogger");
 const { postPayrollPayment } = require("../services/accountingService");
 const {
-  calculateJamaicanPayroll,
+  calculateJamaicanPayroll, resolveHeart,
   normalizePayrollDate,
   roundMoney,
 } = require("../services/payrollCalculationService");
@@ -1764,6 +1764,10 @@ validateStatutorySelection({
     ) {
       calculation = applyDocumentedExemption(calculation);
     }
+    if(formatDateForComparison(calculationDate).startsWith("2027-")||String(payPeriod).startsWith("2027-")){
+      Object.assign(calculation,{payPeriod,payDate:calculationDate,payFrequency:finalPayFrequency,statutoryTreatment:normalizedStatutoryTreatment});
+      await resolveHeart(calculation,"preview");
+    }
 
     const applyEmployeeStatutoryDeductions =
       normalizedStatutoryTreatment !==
@@ -2274,6 +2278,10 @@ validateStatutorySelection({
         );
     }
 
+    if(formatDateForComparison(calculationDate).startsWith("2027-")||String(payPeriod).startsWith("2027-")){
+      Object.assign(payrollBreakdown,{payPeriod,payDate:calculationDate,payFrequency:finalPayFrequency,statutoryTreatment:normalizedStatutoryTreatment});
+      await resolveHeart(payrollBreakdown,"preview");
+    }
     if (payrollBreakdown.netPay < 0) {
       return res.status(400).json({
         success: false,
@@ -3851,6 +3859,7 @@ const approvePayroll = async (
           "leavePayrollAssessment"
         );
 
+        await resolveHeart(payroll,"approve",session);
         payroll.status = "Approved";
                 payroll.approvedByUserId = approvalActorId;
         payroll.approvalMethod = approvalMethod;
@@ -4145,6 +4154,7 @@ await assertOwner({
         fail("Approved net pay and individual advance recoveries do not reconcile.");
       }
 
+      await resolveHeart(payroll,"pay",session);
       const journal = await postPayrollPayment({
         paymentAccount: recorded ? {linkedChartAccountCode:CLEAR_CODE} : account,
         payroll,
@@ -4322,6 +4332,7 @@ const cancelPayroll = async (req, res) => {
           throw error;
         }
 
+        await resolveHeart(payroll,"cancel",session);
         leaveReversalResult =
           await reversePayrollLeaveEffects({
             payroll,
