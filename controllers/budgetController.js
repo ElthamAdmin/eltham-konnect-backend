@@ -322,7 +322,81 @@ const updateBudget = handle(async (req, res) => {
   });
 });
 
+// A planning document never posts to the accounting engine.
+const mongoose = require("mongoose");
+const Plan27 = mongoose.models.EKAnnualPlan || mongoose.model("EKAnnualPlan",new mongoose.Schema({
+  _id:String,revision:Number,inputs:mongoose.Schema.Types.Mixed,changedBy:String
+},{timestamps:true,versionKey:false}));
+const planEntity="EK-SP-2026",planKey=planEntity+"-2027";
+function cleanPlan(data){
+  function parse(obj,fields){
+    if(!obj||typeof obj!=="object"||Array.isArray(obj))T.fail("Missing planning values.",400);
+    const result={};
+    for(const field of fields){
+      const v=obj[field];
+      if(v===""||v===null){result[field]="";continue;}
+      if(!["number","string"].includes(typeof v)||!/^\d{1,10}(\.\d{1,2})?$/.test(String(v))||
+        (field==="variable"&&Number(v)>100))T.fail("Check "+field+" in your plan.",400);
+      result[field]=String(Number(v));
+    }
+    return result;
+  }
+  if(!Array.isArray(data?.months)||data.months.length!==12)T.fail("Provide twelve months.",400);
+  return {...parse(data,["cash","floor","card"]),months:data.months.map(x=>parse(x,["sales","fixed","variable","receipts","outflows","charges","finance","payment"]))};
+}
+async function planScope(req){
+  if(req.params.code!==planEntity)T.fail("Select Eltham Konnect sole trader.",400);
+  await S.resolve(planEntity,"2027-01-01","2027-12-31",null,true);
+}
+const getPlan27=handle(async(req,res)=>{
+  await planScope(req);
+  const [doc,items,edge]=await Promise.all([
+    Plan27.findById(planKey).lean(),
+    Budget.find({entityCode:planEntity,budgetYear:2027,frequency:"Monthly",budgetType:{$in:["Operating","Revenue"]}}).lean(),
+    require("../models/DebtAccount").findOne({debtNumber:"DEBT-1778817466775"}).select("entityCode currency statementReviews balanceReviews").lean()
+  ]);
+  let reference=null;
+  if(edge&&(!edge.entityCode||edge.entityCode===planEntity)&&(!edge.currency||edge.currency==="JMD")){
+    const s=edge.statementReviews?.at(-1),b=edge.balanceReviews?.at(-1);
+    reference={statement:s?.amount,date:s?.asOf,current:b?.current,asOf:b?.asOf};
+  }
+  const checked=[];
+  for(let i=0;i<items.length;i+=5)checked.push(...await Promise.all(items.slice(i,i+5).map(evaluateBudget)));
+  const months=Array.from({length:12},(_,i)=>{
+    const lines=markOverlaps(checked.filter(x=>x.budgetMonth===i+1));
+    function group(type){
+      const set=lines.filter(x=>x.budgetType===type);
+      if(!set.length)return {issue:"No monthly plans"};
+      if(set.some(x=>x.overlapWarning))return {issue:"Overlapping plans"};
+      if(set.some(x=>x.currency!=="JMD"||!Number.isFinite(x.plannedAmount)))return {issue:"Check plans"};
+      const total=k=>set.reduce((n,x)=>n+Math.round(x[k]*100),0)/100;
+      const planned=total("plannedAmount");
+      if(set.some(x=>x.comparisonStatus!=="Recorded ledger comparison"||!Number.isFinite(x.actualAmount)||!x.ledgerRowCount))
+        return {planned,issue:"Incomplete ledger coverage"};
+      return {planned,actual:total("actualAmount")};
+    }
+    return {sales:group("Revenue"),costs:group("Operating")};
+  });
+  res.json({revision:doc?.revision||0,inputs:doc?.inputs||null,canEdit:req.user?.role==="Admin",months,reference});
+});
+const savePlan27=handle(async(req,res)=>{
+  if(req.user?.role!=="Admin")T.fail("Only administrators can save forecasts.",403);
+  await planScope(req);
+  const revision=req.body?.revision;
+  if(!Number.isSafeInteger(revision)||revision<0)T.fail("Refresh your forecast.",400);
+  const inputs=cleanPlan(req.body.inputs);
+  let doc;
+  try{
+    doc=await Plan27.findOneAndUpdate({_id:planKey,revision},
+      {$set:{inputs,changedBy:String(req.user.userId||req.user._id||req.user.email)},$inc:{revision:1}},
+      {new:true,upsert:revision===0,runValidators:true}).lean();
+  }catch(err){if(err.code!==11000)throw err;}
+  if(!doc)T.fail("A newer forecast exists. Reload before editing.",409);
+  res.json({revision:doc.revision,inputs:doc.inputs});
+});
+
 module.exports = {
+  getPlan27, savePlan27,
   getBudgets,
   createBudget,
   updateBudget,

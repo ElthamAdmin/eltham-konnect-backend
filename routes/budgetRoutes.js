@@ -6,6 +6,7 @@ const {
 } = require("../middleware/authMiddleware");
 
 const {
+  getPlan27,savePlan27,
   getBudgets,
   createBudget,
   updateBudget,
@@ -18,6 +19,8 @@ router.use(
   requireAnyPermission(["finance"])
 );
 
+router.get("/forecast/2027/:code",getPlan27);
+router.put("/forecast/2027/:code",savePlan27);
 router.get("/", getBudgets);
 router.post("/", createBudget);
 router.patch("/:budgetNumber", updateBudget);
