@@ -12,6 +12,10 @@ const {
   recordDebtPayment,
 } = require("../controllers/debtManagerController");
 
+const ownerHandlers=require("../controllers/debtManagerController");
+router.get("/owner-plan",protect,requirePermission("finance"),ownerHandlers.loadPrivate);
+router.put("/owner-plan",protect,requirePermission("finance"),ownerHandlers.savePrivate);
+router.post("/owner-plan/paid",protect,requirePermission("finance"),ownerHandlers.postEdge);
 router.get("/", protect, requirePermission("finance"), getDebtManagerData);
 router.post("/", protect, requirePermission("finance"), createDebtAccount);
 router.put("/:debtNumber", protect, requirePermission("finance"), updateDebtAccount);

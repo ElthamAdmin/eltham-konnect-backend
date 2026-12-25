@@ -369,6 +369,70 @@ const catchResponse = (res, error) => {
 };
 
 // Owner-confirmed classifications. Only exact historical IDs are covered.
+// Owner access is opt-in. Never infer identity from role or display name.
+const ownerOK=req=>req.user?.role==="Admin" && typeof req.user.userId==="string" &&
+  !!process.env.EKOS_OWNER_USER_ID?.trim() && req.user.userId===process.env.EKOS_OWNER_USER_ID.trim();
+function ownerOnly(req){if(!ownerOK(req))fail("Owner access required.",403)}
+const privateModel=(n,fields)=>mongoose.models[n]||mongoose.model(n,new mongoose.Schema({_id:String,...fields},{versionKey:false,timestamps:true}));
+const Personal27=privateModel("EKPrivatePlan",{revision:Number,plan:mongoose.Schema.Types.Mixed});
+const EdgeReceipt=privateModel("EKEdgeReceipt",{actor:String,day:String,amount:Number,ref:String,journal:String});
+const centsEdge=v=>Math.round(v*100);
+function cashField(x){
+ if(typeof x!=="string"||!/^\d{1,8}(\.\d{1,2})?$/.test(x))fail("Enter JMD amounts with up to two decimal places.",400);
+ return x;
+}
+function privatePlan(p){
+ if(!Array.isArray(p?.rows)||p.rows.length!==12)fail("Check twelve months.",400);
+ return {opening:cashField(p.opening),rate:cashField(p.rate),rows:p.rows.map(m=>Object.fromEntries(
+ "salary extra remit living loan payday visa reserve target minimum fees".split(" ").map(k=>[k,cashField(m?.[k])])
+ ))};
+}
+const privateEndpoint=handler=>async(req,res)=>{
+ res.set("Cache-Control","no-store");
+ try{ownerOnly(req);return res.json(await handler(req))}
+ catch(e){return res.status(e.statusCode||409).json({message:e.statusCode?e.message:"Refresh and review history before retrying. Check for duplicates or a changed revision."})}
+};
+const profileKey=req=>"2027:"+req.user.userId;
+const loadPrivate=privateEndpoint(async req=>{
+ const doc=await Personal27.findById(profileKey(req)).lean();
+ const ledger=await Chart.findOne({accountCode:"2200"}).lean();
+ const receipts=await EdgeReceipt.find().sort({day:-1}).select("day amount ref journal -_id").lean();
+ return {plan:doc?.plan,revision:doc?.revision||0,ledger:ledger?.currentBalance,receipts};
+});
+const savePrivate=privateEndpoint(async req=>{
+ const {revision,plan}=req.body||{};
+ if(!Number.isSafeInteger(revision)||revision<0||Number(plan?.rate)>100)fail("Check revision and monthly rate.",400);
+ const doc=await Personal27.findOneAndUpdate({_id:profileKey(req),revision},{$inc:{revision:1},$set:{plan:privatePlan(plan)}},{new:true,upsert:revision===0});
+ if(!doc)fail("Plan changed. Reload first.");
+ return {revision:doc.revision};
+});
+const postEdge=privateEndpoint(async req=>{
+ const b=req.body||{},day=date(b.day,"Payment day"),amount=Number(cashField(b.amount));
+ const ref=typeof b.ref==="string"?b.ref.trim().toUpperCase():"";
+ if(day<"2026-12-25"||day>today()||!amount||b.confirm!==true||!/^[A-Z0-9][A-Z0-9 -]{4,59}$/.test(ref))fail("Check actual payment date, amount, confirmation and bank reference.",400);
+ const id=hash(["2200",ref.replace(/[- ]/g,"")]);
+ let journal;
+ await mongoose.connection.transaction(async session=>{
+  const entity=await Entity.findOne({entityCode:"EK-SP-2026",lifecycleStatus:"Active"}).session(session).lean();
+  const d=await DebtAccount.findOne({debtNumber:edgeId,status:"Active"}).session(session).lean();
+  if(!entity||!entity.effectiveFrom||day<entity.effectiveFrom||(entity.effectiveTo&&day>entity.effectiveTo)||!d||slicePortfolio([d],[],false).debts[0].conflict)fail("Review active sole trader and Edge ownership.");
+  const card=await Chart.findOne({accountCode:"2200",accountCategory:"Liability",normalBalance:"Credit",status:"Active"}).session(session).lean();
+  const equity=await Chart.findOne({accountCode:"3010",accountCategory:"Equity",normalBalance:"Credit",status:"Active"}).session(session).lean();
+  if(!card||card.accountName!=="Business Edge Visa Credit Card"||equity?.accountName!=="Owner Contributions"||!Number.isFinite(card.currentBalance)||card.currentBalance!==b.ledger||centsEdge(card.currentBalance)<centsEdge(amount))fail("Verify accounts 2200 and 3010, refresh the ledger and reconcile first.");
+  if(await EdgeReceipt.exists({$or:[{_id:id},{day,amount}]}).session(session)||
+     await Journal.exists({$or:[{reference:ref},{entryDate:day,lines:{$elemMatch:{accountCode:"2200",debit:amount}}}]}).session(session)||
+     await DebtPayment.exists({debtNumber:edgeId,$or:[{paymentReference:ref},{paymentDate:day}]}).session(session))fail("Possible duplicate. Check the original receipt and journal.");
+  const j=await postJournalEntry({session,entryDate:day,sourceModule:"Debt Manager",reference:ref,memo:"Owner paid Business Edge directly • "+ref,
+   entityCode:entity.entityCode,entityId:entity._id,entitySnapshot:{entityCode:entity.entityCode,legalName:entity.legalName,entityType:entity.entityType},
+   createdBy:req.user.fullName||req.user.userId,lines:[{accountCode:"2200",debit:amount,credit:0,description:"Direct card repayment"},{accountCode:"3010",debit:0,credit:amount,description:"Owner contribution"}]});
+  journal=j.entryNumber;
+  if(!journal||j.status!=="Posted")fail("Journal not confirmed.");
+  await EdgeReceipt.create([{_id:id,actor:req.user.userId,day,amount,ref,journal}],{session});
+  await audit(req,session,"EDGE_OWNER_PAYMENT",d,{journal,amount,day});
+ });
+ return {journal};
+});
+
 const personalIds = new Set(["DEBT-1782075474065","DEBT-1782075614172","DEBT-1778817296647"]);
 const edgeId = "DEBT-1778817466775";
 const legacy = id => personalIds.has(id) || id === edgeId;
@@ -412,6 +476,7 @@ const saveTracking=async(req,res)=>{
  try{
   if(req.user?.role!=="Admin")fail("Administrator access required.",403);
   const batch=req.body?.format==="EKOS-Debt-2";
+  if(batch||personalIds.has(req.body?.id))ownerOnly(req);
   const rows=batch?req.body.accounts:[req.body];
   if(!Array.isArray(rows)||rows.length!==(batch?5:1)||rows.some(x=>!x||!legacy(x.id))||new Set(rows.map(x=>x.id)).size!==rows.length)fail("Invalid tracker selection.",400);
   await requiredIndex(DebtAccount,"debtNumber");
@@ -452,6 +517,7 @@ const saveStatement = async (req,res) => {
   try {
     if(req.user?.role !== "Admin") fail("Admin access required.",403);
     const id=req.params.debtNumber;
+    if(personalIds.has(id))ownerOnly(req);
     if(!legacy(id)) fail("Select an eligible tracker.",400);
     const b=req.body || {};
     const asOf=date(b.asOf,"Statement date");
@@ -521,7 +587,7 @@ const getDebtManagerData = async (req, res) => {
 
     const personal=req.query.portfolio==="Personal";
     const canReview=req.user?.role==="Admin";
-    if(personal&&!canReview) fail("Admin access required.",403);
+    if(personal)ownerOnly(req);
     const {debts,payments}=slicePortfolio(allDebts,allPayments,personal);
     for(const d of debts) if(d.balanceReviews)d.balanceReviews=d.balanceReviews.map(r=>Object.fromEntries(profileFields.filter(k=>r[k]!=null).map(k=>[k,r[k]])));
     const postingDebts=debts.filter(d=>!d.trackerOnly);
@@ -533,7 +599,7 @@ const getDebtManagerData = async (req, res) => {
     return res.json({
       success: true,
       data: {
-        balanceTracking:true,statementTracking:true,canReview,portfolio:personal?"Personal":"Business",
+        ownerAccess:ownerOK(req),edgeReview:ownerOK(req)?(()=>{const d=allDebts.find(x=>x.debtNumber===edgeId),v=d?.balanceReviews?.at(-1);return {current:v?.current,monthlyRate:v?.monthlyRate}})():undefined,balanceTracking:true,statementTracking:true,canReview,portfolio:personal?"Personal":"Business",
         debts,
         payments,
         chartAccounts,
@@ -1268,7 +1334,7 @@ const recordDebtPayment = async (req, res) => {
   }
 };
 
-module.exports = {
+module.exports = {loadPrivate,savePrivate,postEdge,
   saveTracking,
   saveStatement,
   getDebtManagerData,

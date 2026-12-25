@@ -342,7 +342,7 @@ function cleanPlan(data){
     return result;
   }
   if(!Array.isArray(data?.months)||data.months.length!==12)T.fail("Provide twelve months.",400);
-  return {...parse(data,["cash","floor","card"]),months:data.months.map(x=>parse(x,["sales","fixed","variable","receipts","outflows","charges","finance","payment"]))};
+  return {...parse(data,["cash","floor","card"]),months:data.months.map(x=>parse(x,["sales","fixed","variable","receipts","outflows","charges","finance","payment","ownerPayment"]))};
 }
 async function planScope(req){
   if(req.params.code!==planEntity)T.fail("Select Eltham Konnect sole trader.",400);
@@ -377,7 +377,7 @@ const getPlan27=handle(async(req,res)=>{
     }
     return {sales:group("Revenue"),costs:group("Operating")};
   });
-  res.json({revision:doc?.revision||0,inputs:doc?.inputs||null,canEdit:req.user?.role==="Admin",months,reference});
+  res.json({splitFunding:true,revision:doc?.revision||0,inputs:doc?.inputs||null,canEdit:req.user?.role==="Admin",months,reference});
 });
 const savePlan27=handle(async(req,res)=>{
   if(req.user?.role!=="Admin")T.fail("Only administrators can save forecasts.",403);
